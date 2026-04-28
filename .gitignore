@@ -1,0 +1,4 @@
+node_modules/
+autoresearch-results/
+*.log
+.env
