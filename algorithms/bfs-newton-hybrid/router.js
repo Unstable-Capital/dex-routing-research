@@ -13,11 +13,11 @@ const DISCOVERY_FRACTIONS = [[0, 1], [1, 1000], [5, 1000], [1, 100], [5, 100],
 
 const FALLBACK_EXCHANGES_MAINNET = [
   'UniswapV3', 'UniswapV4', 'CurveV1StableNg', 'BalancerV3', 'MaverickV2', 'SolidlyV3',
-  'FluidDex', 'EkuboV3', 'wstETH', 'LitePsm', 'Spark', 'sUSDe', 'SkyConverter'
+  'FluidDex', 'wstETH', 'LitePsm', 'Spark', 'sUSDe', 'PancakeswapV3'
 ];
 const FALLBACK_EXCHANGES_BASE = [
   'AerodromeSlipstream', 'AerodromeSlipstreamNewFactory', 'Aerodrome', 'PancakeswapV3', 'UniswapV3',
-  'MaverickV2', 'SolidlyV3', 'CurveV1StableNg', 'BalancerV3', 'wstETH'
+  'MaverickV2', 'SolidlyV3', 'CurveV1StableNg', 'BalancerV3', 'FluidDex', 'wstETH'
 ];
 
 const PERCENTAGES = [];
@@ -328,12 +328,12 @@ export async function routeRecord({ adapters, record, directPools, multiHopPaths
 
   // Run multi-candidate BFS in both modes
   const strictMulti = bfsSplitOptimizationMultiCandidate({
-    percentToQuotes, percentages: PERCENTAGES, maxSplits: 7, topK: 3,
-    queueCap: 1000, deduplicationMode: 'strict'
+    percentToQuotes, percentages: PERCENTAGES, maxSplits: 7, topK: 5,
+    queueCap: 2000, deduplicationMode: 'strict'
   });
   const softMulti = bfsSplitOptimizationMultiCandidate({
-    percentToQuotes, percentages: PERCENTAGES, maxSplits: 7, topK: 3,
-    queueCap: 1000, deduplicationMode: 'soft'
+    percentToQuotes, percentages: PERCENTAGES, maxSplits: 7, topK: 5,
+    queueCap: 2000, deduplicationMode: 'soft'
   });
 
   // Deduplicate candidates across modes by sorted route IDs
@@ -450,11 +450,18 @@ export async function routeRecord({ adapters, record, directPools, multiHopPaths
       method = 'newton-best-seen';
       newtonBestSeenCount++;
     } else {
-      // Bisection fallback
-      refinedAmounts = bisectionFallback(newtonPaths, totalAmountScaled);
-      method = 'bisection-fallback';
+      const bisectionAmounts = bisectionFallback(newtonPaths, totalAmountScaled);
+      const newtonOutput = evalTotalOutput(newtonPaths, amounts);
+      const bisectionOutput = evalTotalOutput(newtonPaths, bisectionAmounts);
+      if (bisectionOutput >= newtonOutput) {
+        refinedAmounts = bisectionAmounts;
+        method = 'bisection-fallback';
+        divergence = computePriceDivergence(newtonPaths, bisectionAmounts);
+      } else {
+        method = 'newton-best-seen';
+        divergence = finalDivergence;
+      }
       bisectionFallbackCount++;
-      divergence = computePriceDivergence(newtonPaths, refinedAmounts);
     }
 
     // Evaluate refined solution
@@ -742,6 +749,14 @@ function convertToSplitAmounts(floatAmounts, srcDecimals, totalAmountBigInt) {
     }
   }
   return amounts;
+}
+
+function evalTotalOutput(paths, amounts) {
+  let total = 0;
+  for (let i = 0; i < paths.length; i++) {
+    if (amounts[i] > 0) total += evaluatePathOutput(paths[i], amounts[i]);
+  }
+  return total;
 }
 
 function computePriceDivergence(paths, amounts) {

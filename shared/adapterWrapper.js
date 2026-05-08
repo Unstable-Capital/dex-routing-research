@@ -32,7 +32,24 @@ const ADAPTER_MAP = {
   'SkyConverter':                  { module: (process.env.PARASWAP_DEX_LIB || process.cwd() + '/../paraswap-dex-lib') + '/src/dex/sky-converter/sky-converter.ts', className: 'SkyConverter', dexKey: 'SkyConverter' },
 };
 
-const SKIP_EXCHANGES = new Set(['CurveV2', 'Native', 'AugustusRFQ', 'metric']);
+const SKIP_EXCHANGES = new Set(['CurveV2', 'Native', 'AugustusRFQ', 'metric', 'SkyConverter', 'QuickSwapV4', 'EkuboV3']);
+
+// Adapters that need initializePricing() — global pool discovery, slow but cached
+const SLOW_INIT_EXCHANGES = new Set(['FluidDex', 'CurveV1StableNg', 'CurveV1', 'BalancerV3', 'UniswapV4']);
+
+// Fast adapters: work without initializePricing or init quickly per-pool
+const FAST_EXCHANGES = {
+  mainnet: ['UniswapV3', 'MaverickV2', 'SolidlyV3', 'wstETH', 'LitePsm', 'Spark', 'sUSDe', 'PancakeswapV3'],
+  base: ['AerodromeSlipstream', 'AerodromeSlipstreamNewFactory', 'Aerodrome', 'PancakeswapV3', 'UniswapV3', 'SolidlyV3', 'MaverickV2', 'wstETH'],
+};
+const SLOW_EXCHANGES = {
+  mainnet: ['CurveV1StableNg', 'BalancerV3', 'FluidDex', 'UniswapV4'],
+  base: ['CurveV1StableNg', 'BalancerV3', 'FluidDex'],
+};
+const ALL_EXCHANGES = {
+  mainnet: [...FAST_EXCHANGES.mainnet, ...SLOW_EXCHANGES.mainnet],
+  base: [...FAST_EXCHANGES.base, ...SLOW_EXCHANGES.base],
+};
 
 export async function createAdapterSystem(rpcUrls) {
   process.env.HTTP_PROVIDER_1 = process.env.HTTP_PROVIDER_1 || rpcUrls.mainnet;
@@ -46,6 +63,7 @@ export async function createAdapterSystem(rpcUrls) {
 
   const adapterCache = new Map();
   const moduleCache = new Map();
+  const initDone = new Set();  // tracks which adapters have been initialized
 
   function loadModule(modulePath) {
     if (!moduleCache.has(modulePath)) {
@@ -68,7 +86,6 @@ export async function createAdapterSystem(rpcUrls) {
       const mod = loadModule(info.module);
       const AdapterClass = mod[info.className];
       if (!AdapterClass) {
-        console.error(`  WARN: Class ${info.className} not found in ${info.module}`);
         adapterCache.set(cacheKey, null);
         return null;
       }
@@ -84,6 +101,38 @@ export async function createAdapterSystem(rpcUrls) {
     }
   }
 
+  // Option B: init slow adapters once at latest block, cache pool registry
+  // Then per-record quoting only calls getPricesVolume at the historical block
+  async function initSlowAdapters(chains = ['mainnet']) {
+    const startTime = Date.now();
+    console.error(`Initializing slow adapters at latest block...`);
+
+    for (const chain of chains) {
+      const slowList = SLOW_EXCHANGES[chain] || [];
+      for (const exchange of slowList) {
+        const initKey = `${chain}:${exchange}`;
+        if (initDone.has(initKey)) continue;
+
+        const adapter = getOrCreateAdapter(chain, exchange);
+        if (!adapter || typeof adapter.initializePricing !== 'function') continue;
+
+        try {
+          console.error(`  Initializing ${exchange} on ${chain}...`);
+          const t0 = Date.now();
+          await Promise.race([
+            adapter.initializePricing('latest'),
+            new Promise((_, rej) => setTimeout(() => rej(new Error('init timeout')), 30000))
+          ]);
+          initDone.add(initKey);
+          console.error(`  ${exchange} on ${chain}: initialized in ${Date.now() - t0}ms`);
+        } catch (err) {
+          console.error(`  WARN: initializePricing failed for ${exchange} on ${chain}: ${err.message}`);
+        }
+      }
+    }
+    console.error(`Slow adapter init complete in ${Date.now() - startTime}ms`);
+  }
+
   async function quotePool({ chain, exchange, srcToken, destToken, amounts, blockNumber, poolAddresses }) {
     if (SKIP_EXCHANGES.has(exchange)) return null;
 
@@ -96,12 +145,13 @@ export async function createAdapterSystem(rpcUrls) {
     try {
       let poolIds = await adapter.getPoolIdentifiers(src, dst, SwapSide.SELL, blockNumber);
 
+      // For slow adapters not yet initialized, try init at latest (one-time)
       if ((!poolIds || poolIds.length === 0) && typeof adapter.initializePricing === 'function') {
-        const initKey = `${chain}:${exchange}:init`;
-        if (!adapterCache.has(initKey)) {
-          adapterCache.set(initKey, true);
+        const initKey = `${chain}:${exchange}`;
+        if (!initDone.has(initKey)) {
+          initDone.add(initKey);
           try {
-            await adapter.initializePricing(blockNumber);
+            await adapter.initializePricing('latest');
             poolIds = await adapter.getPoolIdentifiers(src, dst, SwapSide.SELL, blockNumber);
           } catch (initErr) {
             console.error(`  WARN: initializePricing failed for ${exchange} on ${chain}: ${initErr.message}`);
@@ -118,6 +168,7 @@ export async function createAdapterSystem(rpcUrls) {
         if (filtered.length > 0) poolIds = filtered;
       }
 
+      // getPricesVolume at the historical block — pool state is fetched per-call
       const result = await adapter.getPricesVolume(src, dst, amounts, SwapSide.SELL, blockNumber, poolIds || undefined);
       if (!result || result.length === 0) return null;
 
@@ -142,6 +193,46 @@ export async function createAdapterSystem(rpcUrls) {
     }
   }
 
+  const PER_ADAPTER_TIMEOUT = 15000;
+
+  async function discoverAllPools({ chain, srcToken, destToken, amounts, blockNumber, fastOnly = false }) {
+    const exchanges = fastOnly
+      ? (FAST_EXCHANGES[chain] || FAST_EXCHANGES.mainnet)
+      : (ALL_EXCHANGES[chain] || ALL_EXCHANGES.mainnet);
+    const startTime = Date.now();
+    let rpcCalls = 0;
+
+    const results = await Promise.allSettled(exchanges.map(async (exchange) => {
+      rpcCalls++;
+      try {
+        const quotes = await Promise.race([
+          quotePool({ chain, exchange, srcToken, destToken, amounts, blockNumber, poolAddresses: [] }),
+          new Promise((_, rej) => setTimeout(() => rej(new Error(`${exchange} timeout`)), PER_ADAPTER_TIMEOUT))
+        ]);
+        if (quotes) rpcCalls += quotes.length;
+        return { exchange, quotes };
+      } catch (err) {
+        return { exchange, quotes: null };
+      }
+    }));
+
+    const pools = [];
+    const seen = new Set();
+    for (const result of results) {
+      if (result.status !== 'fulfilled' || !result.value.quotes) continue;
+      for (const pq of result.value.quotes) {
+        if (!pq.prices || pq.prices.every(p => p === 0n)) continue;
+        const addr = (pq.poolAddress || 'unknown').toLowerCase();
+        if (seen.has(addr)) continue;
+        seen.add(addr);
+        pools.push(pq);
+      }
+    }
+
+    const elapsed = Date.now() - startTime;
+    return { pools, rpcCalls, elapsedMs: elapsed };
+  }
+
   function close() {
     try {
       for (const helper of Object.values(dexHelpers)) {
@@ -150,5 +241,5 @@ export async function createAdapterSystem(rpcUrls) {
     } catch {}
   }
 
-  return { quotePool, close };
+  return { quotePool, discoverAllPools, initSlowAdapters, close };
 }

@@ -1,11 +1,11 @@
 import { getSpotPriceForPath, getDerivativeSpotPriceForPath } from './paths.js';
 
 const PRICE_ERROR_TOLERANCE = 0.00001;
-const MAX_ITERATIONS = 50;
+const MAX_ITERATIONS = 100;
 const MIN_DERIV = 1e-18;
 const MAX_SP = 1e12;
 const INITIAL_ETA = 1.0;
-const MIN_ETA = 0.0625;
+const MIN_ETA = 0.01;
 
 export function dampedNewtonIterate({ paths, initialAmounts, totalAmount }) {
   if (paths.length <= 1) {

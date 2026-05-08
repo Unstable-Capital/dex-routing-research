@@ -50,3 +50,16 @@ for (const [chain, tokens] of Object.entries(TOKENS)) {
 export function getTokenByAddress(chain, address) {
   return _addressIndex[chain]?.[address.toLowerCase()] || null;
 }
+
+const _symbolIndex = {};
+for (const [chain, tokens] of Object.entries(TOKENS)) {
+  _symbolIndex[chain] = {};
+  for (const [key, tok] of Object.entries(tokens)) {
+    _symbolIndex[chain][tok.symbol] = tok;
+    _symbolIndex[chain][key] = tok;
+  }
+}
+
+export function getTokenBySymbol(chain, symbol) {
+  return _symbolIndex[chain]?.[symbol] || null;
+}
