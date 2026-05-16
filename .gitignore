@@ -2,3 +2,10 @@ node_modules/
 autoresearch-results/
 *.log
 .env
+stdout_*.ndjson
+stderr_*.log
+stderr_*.tmp
+data/
+*.pdf
+*.html
+*.log

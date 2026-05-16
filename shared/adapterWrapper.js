@@ -105,9 +105,19 @@ export async function createAdapterSystem(rpcUrls) {
   // Then per-record quoting only calls getPricesVolume at the historical block
   async function initSlowAdapters(chains = ['mainnet']) {
     const startTime = Date.now();
-    console.error(`Initializing slow adapters at latest block...`);
+    console.error(`Initializing slow adapters...`);
 
     for (const chain of chains) {
+      // Resolve actual block number — some adapters (UniswapV4) reject 'latest' string in subgraph queries
+      const helper = dexHelpers[chain];
+      let blockNumber;
+      try {
+        blockNumber = await helper.provider.getBlockNumber();
+        console.error(`  ${chain} current block: ${blockNumber}`);
+      } catch {
+        blockNumber = 'latest';
+      }
+
       const slowList = SLOW_EXCHANGES[chain] || [];
       for (const exchange of slowList) {
         const initKey = `${chain}:${exchange}`;
@@ -120,7 +130,7 @@ export async function createAdapterSystem(rpcUrls) {
           console.error(`  Initializing ${exchange} on ${chain}...`);
           const t0 = Date.now();
           await Promise.race([
-            adapter.initializePricing('latest'),
+            adapter.initializePricing(blockNumber),
             new Promise((_, rej) => setTimeout(() => rej(new Error('init timeout')), 30000))
           ]);
           initDone.add(initKey);
@@ -151,7 +161,12 @@ export async function createAdapterSystem(rpcUrls) {
         if (!initDone.has(initKey)) {
           initDone.add(initKey);
           try {
-            await adapter.initializePricing('latest');
+            // Resolve actual block number — UV4 subgraph rejects 'latest' string
+            let initBlock = blockNumber;
+            if (typeof initBlock === 'string') {
+              try { initBlock = await dexHelpers[chain].provider.getBlockNumber(); } catch {}
+            }
+            await adapter.initializePricing(initBlock);
             poolIds = await adapter.getPoolIdentifiers(src, dst, SwapSide.SELL, blockNumber);
           } catch (initErr) {
             console.error(`  WARN: initializePricing failed for ${exchange} on ${chain}: ${initErr.message}`);

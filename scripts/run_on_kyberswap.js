@@ -13,8 +13,15 @@ async function main() {
   const adapters = await createAdapterSystem(rpcUrls);
   const allRecords = loadKyberswapDataset(datasetPath);
   const records = allRecords.slice(0, maxRecords);
+  const fastOnly = process.argv.includes('--fast');
 
-  console.error(`Testing discoverAllPools on ${records.length} kyberswap records\n`);
+  // Option B: init slow adapters once at latest block, then quote at historical blocks
+  if (!fastOnly) {
+    const chains = [...new Set(records.map(r => r.chain))];
+    await adapters.initSlowAdapters(chains);
+  }
+
+  console.error(`\nTesting discoverAllPools on ${records.length} kyberswap records (${fastOnly ? 'fast only' : 'all adapters'})\n`);
 
   let totalRpc = 0;
   let totalTime = 0;
@@ -23,8 +30,6 @@ async function main() {
   for (let i = 0; i < records.length; i++) {
     const r = records[i];
     const amounts = buildSampleAmounts(r.amount);
-
-    const fastOnly = process.argv.includes('--fast');
     const { pools, rpcCalls, elapsedMs } = await adapters.discoverAllPools({
       chain: r.chain,
       srcToken: r.srcToken,

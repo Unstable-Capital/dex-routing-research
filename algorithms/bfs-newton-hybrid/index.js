@@ -3,19 +3,10 @@ config({ path: './.env' });
 
 import { loadDataset } from '../../shared/datasetLoader.js';
 import { createAdapterSystem } from '../../shared/adapterWrapper.js';
-import { discoverPools } from '../../shared/poolDiscovery.js';
 import { validateResults } from '../../shared/quoteValidator.js';
+import { discoverPools } from '../../shared/poolDiscovery.js';
 import { routeRecord } from './router.js';
 import { computeEthToOutputRate, getBaseFeePerGas } from '../bounded-dfs/rateUtils.js';
-
-const FALLBACK_EXCHANGES_MAINNET = [
-  'UniswapV3', 'UniswapV4', 'CurveV1StableNg', 'BalancerV3', 'MaverickV2', 'SolidlyV3',
-  'FluidDex', 'EkuboV3', 'wstETH', 'LitePsm', 'Spark', 'sUSDe', 'SkyConverter'
-];
-const FALLBACK_EXCHANGES_BASE = [
-  'AerodromeSlipstream', 'AerodromeSlipstreamNewFactory', 'Aerodrome', 'PancakeswapV3', 'UniswapV3',
-  'MaverickV2', 'SolidlyV3', 'CurveV1StableNg', 'BalancerV3', 'wstETH'
-];
 
 const DISCOVERY_FRACTIONS = [[0, 1], [1, 1000], [5, 1000], [1, 100], [5, 100],
   [1, 10], [2, 10], [3, 10], [5, 10], [7, 10], [85, 100], [95, 100], [1, 1]];
@@ -32,6 +23,9 @@ async function main() {
   const adapters = await createAdapterSystem(rpcUrls);
   const records = loadDataset(datasetPath);
   console.error(`Loaded ${records.length} records`);
+
+  const chains = [...new Set(records.map(r => r.chain))];
+  await adapters.initSlowAdapters(chains);
 
   const results = [];
   for (let i = 0; i < records.length; i++) {
@@ -84,7 +78,6 @@ async function main() {
     console.error(`  ${pair}: ${stats.withinThreshold}/${stats.count} pass, avg=${stats.avgRatio.toFixed(4)}`);
   }
 
-  // Hybrid-specific diagnostics
   const splitCount = results.filter(r => r.routeType === 'bfs-newton-split').length;
   const singleCount = results.filter(r => r.routeType === 'bfs-newton-single').length;
   const gasAwareSwitches = results.filter(r => r.gasAwareSwitched).length;
@@ -115,12 +108,6 @@ async function main() {
 
 async function processRecord(record, adapters, rpcUrls) {
   const { chain, srcToken, destToken, amount: inputAmount, blockNumber } = record;
-  const { directPools, multiHopPaths } = discoverPools(record);
-  console.error(`  Found ${directPools.length} direct pools, ${multiHopPaths.length} multi-hop paths`);
-
-  const FALLBACK_EXCHANGES = chain === 'base' ? FALLBACK_EXCHANGES_BASE : FALLBACK_EXCHANGES_MAINNET;
-  const quotedAddresses = new Set(directPools.map(p => p.poolAddress.toLowerCase()));
-  const allDirectPools = [...directPools];
 
   const discoveryAmounts = DISCOVERY_FRACTIONS.map(([n, d]) => {
     if (n === 0) return 0n;
@@ -128,41 +115,58 @@ async function processRecord(record, adapters, rpcUrls) {
     return r > 0n ? r : 1n;
   });
 
-  for (const exchange of FALLBACK_EXCHANGES) {
-    try {
-      const quotes = await adapters.quotePool({
-        chain, exchange, srcToken, destToken,
-        amounts: discoveryAmounts, blockNumber, poolAddresses: []
-      });
-      if (quotes) {
-        for (const pq of quotes) {
-          if (!pq.prices || pq.prices.every(p => p === 0n)) continue;
-          const addr = (pq.poolAddress || 'unknown').toLowerCase();
-          if (quotedAddresses.has(addr)) continue;
-          quotedAddresses.add(addr);
-          allDirectPools.push({
-            exchange,
-            poolAddress: pq.poolAddress || `fallback:${exchange}`,
-            srcToken: srcToken.address,
-            destToken: destToken.address,
-            srcTokenInfo: srcToken,
-            destTokenInfo: destToken,
-            hopIndex: 0,
-            totalHops: 1
-          });
-        }
-      }
-    } catch {}
+  // Step A: extract pools from dataset routeData (guaranteed real pools)
+  const { directPools: routeDataPools, multiHopPaths: routeDataMultiHop } = discoverPools(record);
+
+  // Step B: discover additional pools via all adapters
+  const { pools: adapterPools, elapsedMs } = await adapters.discoverAllPools({
+    chain, srcToken, destToken, amounts: discoveryAmounts, blockNumber
+  });
+
+  console.error(`  RouteData pools: ${routeDataPools.length} direct, ${routeDataMultiHop.length} multi-hop`);
+  console.error(`  Adapter pools: ${adapterPools.length} via discoverAllPools() in ${elapsedMs}ms`);
+
+  // Step C: merge and deduplicate by pool address
+  const seenAddresses = new Set();
+  const directPools = [];
+
+  for (const p of routeDataPools) {
+    const addr = (p.poolAddress || '').toLowerCase();
+    if (!addr || seenAddresses.has(addr)) continue;
+    seenAddresses.add(addr);
+    directPools.push({
+      exchange: p.exchange,
+      poolAddress: p.poolAddress,
+      srcToken: srcToken.address,
+      destToken: destToken.address,
+      srcTokenInfo: p.srcTokenInfo || srcToken,
+      destTokenInfo: p.destTokenInfo || destToken,
+      hopIndex: 0,
+      totalHops: 1
+    });
   }
-  if (allDirectPools.length > directPools.length) {
-    console.error(`  Fallback discovery added ${allDirectPools.length - directPools.length} pools`);
+
+  for (const p of adapterPools) {
+    const addr = (p.poolAddress || '').toLowerCase();
+    if (!addr || seenAddresses.has(addr)) continue;
+    seenAddresses.add(addr);
+    directPools.push({
+      exchange: p.exchange,
+      poolAddress: p.poolAddress,
+      srcToken: srcToken.address,
+      destToken: destToken.address,
+      srcTokenInfo: srcToken,
+      destTokenInfo: destToken,
+      hopIndex: 0,
+      totalHops: 1
+    });
   }
 
   const gasPrice = await getBaseFeePerGas(rpcUrls[chain] || rpcUrls.mainnet, blockNumber);
   const ethToOutputRate = await computeEthToOutputRate(adapters, chain, destToken, blockNumber);
 
   const routeResult = await routeRecord({
-    adapters, record, directPools: allDirectPools, multiHopPaths, gasPrice, ethToOutputRate
+    adapters, record, directPools, multiHopPaths: routeDataMultiHop, gasPrice, ethToOutputRate
   });
 
   if (record.bestGrossOutput === 0n) {
@@ -180,7 +184,7 @@ async function processRecord(record, adapters, rpcUrls) {
       refinementMethod: routeResult.refinementMethod,
       newtonConvergedCount: routeResult.newtonConvergedCount,
       priceDivergence: routeResult.priceDivergence,
-      poolCount: allDirectPools.length,
+      poolCount: directPools.length,
       allocations: routeResult.allocations || []
     };
   }
@@ -219,7 +223,7 @@ async function processRecord(record, adapters, rpcUrls) {
     newtonIterations: routeResult.newtonIterations,
     gasPrice: gasPrice.toString(),
     ethToOutputRate: ethToOutputRate.toString(),
-    poolCount: allDirectPools.length,
+    poolCount: directPools.length,
     allocations: routeResult.allocations || []
   };
 }

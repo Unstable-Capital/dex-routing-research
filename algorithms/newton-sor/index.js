@@ -8,14 +8,6 @@ import { validateResults } from '../../shared/quoteValidator.js';
 import { routeRecord } from './router.js';
 import { computeEthToOutputRate, getBaseFeePerGas } from '../bounded-dfs/rateUtils.js';
 
-const FALLBACK_EXCHANGES_MAINNET = [
-  'UniswapV3', 'CurveV1StableNg', 'BalancerV3', 'MaverickV2', 'SolidlyV3',
-  'FluidDex', 'EkuboV3', 'wstETH', 'LitePsm', 'Spark', 'sUSDe', 'SkyConverter'
-];
-const FALLBACK_EXCHANGES_BASE = [
-  'AerodromeSlipstream', 'AerodromeSlipstreamNewFactory', 'Aerodrome', 'PancakeswapV3', 'UniswapV3'
-];
-
 const DISCOVERY_FRACTIONS = [[0, 1], [1, 1000], [5, 1000], [1, 100], [5, 100],
   [1, 10], [2, 10], [3, 10], [5, 10], [7, 10], [85, 100], [95, 100], [1, 1]];
 
@@ -31,6 +23,9 @@ async function main() {
   const adapters = await createAdapterSystem(rpcUrls);
   const records = loadDataset(datasetPath);
   console.error(`Loaded ${records.length} records`);
+
+  const chains = [...new Set(records.map(r => r.chain))];
+  await adapters.initSlowAdapters(chains);
 
   const results = [];
   for (let i = 0; i < records.length; i++) {
@@ -96,45 +91,41 @@ async function processRecord(record, adapters, rpcUrls) {
   const { directPools, multiHopPaths } = discoverPools(record);
   console.error(`  Found ${directPools.length} direct pools, ${multiHopPaths.length} multi-hop paths`);
 
-  // Always-on fallback discovery (streaming-bf pattern)
-  const FALLBACK_EXCHANGES = chain === 'base' ? FALLBACK_EXCHANGES_BASE : FALLBACK_EXCHANGES_MAINNET;
-  const quotedAddresses = new Set(directPools.map(p => p.poolAddress.toLowerCase()));
+  // Step A: keep routeData pools
+  const seenAddresses = new Set(directPools.map(p => p.poolAddress.toLowerCase()));
   const allDirectPools = [...directPools];
 
+  // Step B: discover additional pools via all adapters in parallel
   const discoveryAmounts = DISCOVERY_FRACTIONS.map(([n, d]) => {
     if (n === 0) return 0n;
     const r = (inputAmount * BigInt(n)) / BigInt(d);
     return r > 0n ? r : 1n;
   });
 
-  for (const exchange of FALLBACK_EXCHANGES) {
-    try {
-      const quotes = await adapters.quotePool({
-        chain, exchange, srcToken, destToken,
-        amounts: discoveryAmounts, blockNumber, poolAddresses: []
+  try {
+    const { pools: discoveredPools, elapsedMs } = await adapters.discoverAllPools({
+      chain, srcToken, destToken, amounts: discoveryAmounts, blockNumber
+    });
+    let added = 0;
+    for (const dp of discoveredPools) {
+      const addr = (dp.poolAddress || 'unknown').toLowerCase();
+      if (seenAddresses.has(addr)) continue;
+      seenAddresses.add(addr);
+      allDirectPools.push({
+        exchange: dp.exchange,
+        poolAddress: dp.poolAddress || `discovered:${dp.exchange}`,
+        srcToken: srcToken.address,
+        destToken: destToken.address,
+        srcTokenInfo: srcToken,
+        destTokenInfo: destToken,
+        hopIndex: 0,
+        totalHops: 1
       });
-      if (quotes) {
-        for (const pq of quotes) {
-          if (!pq.prices || pq.prices.every(p => p === 0n)) continue;
-          const addr = (pq.poolAddress || 'unknown').toLowerCase();
-          if (quotedAddresses.has(addr)) continue;
-          quotedAddresses.add(addr);
-          allDirectPools.push({
-            exchange,
-            poolAddress: pq.poolAddress || `fallback:${exchange}`,
-            srcToken: srcToken.address,
-            destToken: destToken.address,
-            srcTokenInfo: srcToken,
-            destTokenInfo: destToken,
-            hopIndex: 0,
-            totalHops: 1
-          });
-        }
-      }
-    } catch {}
-  }
-  if (allDirectPools.length > directPools.length) {
-    console.error(`  Fallback discovery added ${allDirectPools.length - directPools.length} pools`);
+      added++;
+    }
+    if (added > 0) console.error(`  discoverAllPools added ${added} pools (${elapsedMs}ms)`);
+  } catch (err) {
+    console.error(`  WARN: discoverAllPools failed: ${err.message}`);
   }
 
   const gasPrice = await getBaseFeePerGas(rpcUrls[chain] || rpcUrls.mainnet, blockNumber);

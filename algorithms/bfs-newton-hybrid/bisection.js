@@ -22,9 +22,9 @@ export function bisectionFallback(paths, totalAmount) {
     if (rateAtLimit < lowRate) lowRate = rateAtLimit;
   }
 
-  // Widen bounds for safety
-  lowRate *= 0.1;
-  highRate *= 2.0;
+  // Widen bounds for safety — wider range catches edge-case spline geometries
+  lowRate *= 0.01;
+  highRate *= 10.0;
 
   if (lowRate >= highRate) {
     return paths.map(() => totalAmount / paths.length);
