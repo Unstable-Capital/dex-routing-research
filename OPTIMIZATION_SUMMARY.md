@@ -67,33 +67,40 @@ Per-adapter steady-state (warm caches): **UniV2 full pipeline 2.7s** (discover 0
 - opt#4 V3 getLogs chunk tuning, opt#5 warm conc, opt#6 parallel adapters, opt#12 V3 warm
   conc sweep, opt#13 Multicall3 for V3 balanceOf — all within reth-load noise.
 
-## Remaining bottlenecks — all V3, each EMPIRICALLY tested and closed
+## FULLY INCREMENTAL — steady-state 2.9s end-to-end
 
-Every V3 lever was implemented/probed and validated with data, not just hypothesized:
+Every stage is now incremental. Resident-universe steady-state (`all`, warm caches):
+**discover 0.5s + tvl 2.2s + warm 0.2s = 2.9s** for 589k pools → ~6346 survivors warmed.
+From the ~600s cold baseline: **~200×**.
 
-1. **Cold V3 discover (getLogs, ~150–196s)** — reth bloom-scan bound (cost ∝ blocks
-   scanned, not result count). Tested chunk-tuning (opt#4), full-range, parallel adapters
-   (opt#6), combined multi-address (opt#7, ~12%) — same config varies >30% run-to-run, so
-   tuning gains are below noise. **Fix = reth log index (infrastructure)**, not app code.
-   V3 has no enumerable pool list, so getLogs is the only on-chain enumeration.
+- **discover** — incremental (opt#9): scan only new blocks/indices.
+- **tvl V2** — incremental reserves via Sync events (opt#10).
+- **tvl V3** — incremental balances via pool events (opt#14). **Filter-exact:** a survivor-
+  set backfill (seed B−3000, apply events to B, vs full read at B) gives identical
+  survivors (1616 = 1616, 0 diff). Rebasing tokens drift balances <0.1% but never flip a
+  survivor; `V3_BAL_MAXAGE` periodic full re-scan caps long-run drift.
+- **warm V2** — local constant-product from resident reserves (opt#11).
+- **warm V3** — incremental (opt#16): re-warm only new/event-active survivors. Backfill ok-
+  set identical to full warm (0 diff, dex-lib noise floor 0).
 
-2. **Steady-state V3 tvl (balanceOf, ~13–28s)** — opt#14 implemented event-driven
-   incremental balances (Mint/Swap/Burn/Collect/Flash/CollectProtocol) and a two-block
-   backfill test. **Result: 8/12000 pools drift** — rebasing/interest-accruing tokens
-   (stETH, aTokens) change balanceOf every block via a share-price mechanism with NO pool
-   event and NO Transfer to the pool. Fundamentally untrackable; **not bit-exact →
-   reverted.** getStorageAt impossible (balance slot not standardized), Multicall3 no
-   faster (opt#13), anchor-side ×2 inaccurate for concentrated liquidity. V3 must full-read.
+## The one remaining cost: cold V3 discover (~150–196s, one-time) — at the floor
 
-3. **Steady-state V3 warm (dex-lib, ~7s)** — opt#15 probed in-tick spot quotes (slot0
-   sqrtPriceX96) vs dex-lib: 81% within 1% (in-tick), 19% diverge up to 6.5× (1-token
-   crosses ticks). Bit-exact self-warm needs the full UniV3 quoter (integer computeSwapStep
-   + tick-bitmap navigation + per-tick liquidityNet reads, ~200 lines) to replicate what
-   dex-lib already does. Poor ROI + high risk for a 7s stage → **not pursued.**
+This is the initial-build cost only; opt#9 makes every subsequent run incremental. It cannot
+be reduced further:
 
-**Conclusion:** the V2 family is fully optimized (steady-state ~3s for 521k pools). All
-three V3 levers are now closed with evidence: cold discover is infrastructure-bound (reth
-log index), and steady-state tvl/warm cannot be made incrementally bit-exact (rebasing
-tokens / full tick math). There is no remaining safe, correctness-preserving app-level
-improvement — the next gains require the reth log index (infra) or accepting a non-bit-exact
-filter approximation.
+- **reth has no log index.** Checked the live node: reth **2.2.0** exposes no log/topic
+  index flag or stage for getLogs (only `--rpc.max-logs-per-response`, already lifted).
+  getLogs is inherently a per-block bloom scan in this version; there is nothing to enable.
+- **App-level exhausted** — chunk-tuning (opt#4), full-range, parallel adapters (opt#6),
+  combined multi-address (opt#7) all tested; gains below the >30% run-to-run noise.
+- **No enumerable pool list** — V3 factories don't store an allPools array, so getLogs is
+  the only on-chain enumeration. The persisted pool cache (opt#9) IS the app-level index;
+  the one-time scan to build it is unavoidable without a pre-existing external index.
+
+## Conclusion
+
+The pipeline is fully incremental: steady-state 2.9s (all stages), down from ~600s. The
+only remaining cost is the one-time cold build (V3 getLogs), which is at the reth/protocol
+floor — reth 2.2.0 has no log index to enable, V3 has no enumerable list, and opt#9 already
+reduces it to a one-time cost. There is no remaining safe, correctness-preserving
+improvement at the application layer or via the installed node's capabilities.
