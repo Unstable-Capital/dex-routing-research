@@ -52,3 +52,4 @@ getReserves). warm is cheap.
 - WARM/steady-state: discover ~0.2s (opt#9 incremental) + tvl ~2-4s (opt#10 reserves cache + opt#8 decimals) + warm ~10s
 - Steady-state now dominated by the dex-lib WARM stage (~10s). Discover+TVL are near-instant on refresh.
 | 11 | warm (V2) | self-warm V2 survivors via local constant-product from RESIDENT reserves (no dex-lib RPC); per-fork fee | warm 10.3->7.9s; V2 instant (UniV2 4650 survivors in 0.3s). Quotes bit-exact vs dex-lib (0 mismatch, 0.3%-fee forks). V3+Supernova keep dex-lib | -2.4s | | | (this) |
+| 12 | warm (V3) | sweep dex-lib quote concurrency 16/32/48 for V3 | NO IMPROVEMENT: 7.0/7.2/7.1s — dex-lib is per-pool work-bound, not concurrency-bound (same as opt#5). Reverted to conc 16 | 0 | | | (reverted) |
