@@ -7,13 +7,17 @@ export const BLOCK = 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_
 const RPC = process.env.RPC_URL_MAINNET;
 
 // ---- TUNABLES (optimizations adjust these / the functions below) ----
+// Defaults are the committed values; env vars allow fast sweeping during the loop
+// (e.g. TVL_CONC=96 tsx bench_resident.mjs tvl UniswapV2). Winning sweep values get
+// baked back into these defaults as the committed optimization.
+const envi = (k, d) => process.env[k] ? Number(process.env[k]) : d;
 export const TUNE = {
-  discoverBatch: 800,     // eth_calls per JSON-RPC batch (discover)
-  discoverConc: 32,       // concurrent batches (discover)
-  tvlBatch: 800,          // eth_calls per batch (tvl)
-  tvlConc: 32,            // concurrent batches (tvl)
-  v3LogChunk: 500_000,    // getLogs block window (v3 discover)
-  v3LogConc: 32,          // concurrent getLogs (v3 discover)
+  discoverBatch: envi('DISC_BATCH', 800),   // eth_calls per JSON-RPC batch (discover)
+  discoverConc:  envi('DISC_CONC', 32),     // concurrent batches (discover)
+  tvlBatch:      envi('TVL_BATCH', 800),     // eth_calls per batch (tvl)
+  tvlConc:       envi('TVL_CONC', 32),       // concurrent batches (tvl)
+  v3LogChunk:    envi('V3_CHUNK', 500_000),  // getLogs block window (v3 discover)
+  v3LogConc:     envi('V3_CONC', 32),        // concurrent getLogs (v3 discover)
 };
 
 export const ADAPTERS = [
@@ -41,6 +45,13 @@ async function batchCall(calls) {
   const body = calls.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_call', params:[{ to:c.to, data:c.data }, BLOCK_HEX] }));
   const j = await (await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })).json();
   const out = new Array(calls.length); for (const it of j) out[it.id] = it.error ? null : it.result; return out;
+}
+// JSON-RPC batch of eth_getStorageAt — items: [{to, slot}]. Direct state-trie read,
+// no EVM execution → faster than the equivalent eth_call.
+async function batchStorage(items) {
+  const body = items.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_getStorageAt', params:[c.to, c.slot, BLOCK_HEX] }));
+  const j = await (await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })).json();
+  const out = new Array(items.length); for (const it of j) out[it.id] = it.error ? null : it.result; return out;
 }
 async function pMap(items, fn, conc) { const out = new Array(items.length); let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } })); return out; }
 const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
@@ -72,19 +83,28 @@ export async function discover(a) { return a.type === 'v2' ? discoverV2(a) : dis
 // ---- TVL (filter) ----
 async function readBalances(pools, type, ctx) {
   const { decCache } = ctx;
+  const DBG = process.env.DEBUG_TVL; let t0 = Date.now();
   const need = [...new Set(pools.flatMap(p=>[p.token0,p.token1]).map(t=>t.toLowerCase()).filter(t=>!decCache.has(t)))];
   await pMap(chunk(need, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{let d=18;if(r[k]){try{d=Number(BigInt(r[k]));}catch{}}decCache.set(t,d>0&&d<=36?d:18);}); }, TUNE.tvlConc);
+  if (DBG) { console.error(`    [tvl] decimals: ${need.length} tokens ${((Date.now()-t0)/1000).toFixed(1)}s`); t0 = Date.now(); }
   const bal = new Map();
   if (type === 'v2') {
-    await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(p=>({to:p.address,data:SEL.getReserves}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<130)return; bal.set(p.key,{b0:Number(BigInt('0x'+x.slice(2,66)))/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number(BigInt('0x'+x.slice(66,130)))/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
+    // reserves from storage slot 8 (reserve0[0:112] | reserve1[112:224] | ts[224:256])
+    // via eth_getStorageAt — verified identical to getReserves(), but no EVM execution.
+    const M = (1n << 112n) - 1n;
+    await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r=await batchStorage(b.map(p=>({to:p.address,slot:'0x8'}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<66)return; const s=BigInt(x); bal.set(p.key,{b0:Number(s & M)/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number((s>>112n) & M)/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
   } else {
     await pMap(chunk(pools, TUNE.tvlBatch/2 | 0), async b => { const calls=[]; for(const p of b){calls.push({to:p.token0,data:SEL.balanceOf+addrArg(p.address)});calls.push({to:p.token1,data:SEL.balanceOf+addrArg(p.address)});} const r=await batchCall(calls); b.forEach((p,k)=>{const a0=r[2*k],a1=r[2*k+1]; let q0=0n,q1=0n; if(a0){try{q0=BigInt(a0);}catch{}} if(a1){try{q1=BigInt(a1);}catch{}} bal.set(p.key,{b0:Number(q0)/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number(q1)/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
   }
+  if (DBG) console.error(`    [tvl] ${type} balances: ${bal.size} pools ${((Date.now()-t0)/1000).toFixed(1)}s`);
   return bal;
 }
 export async function computeTvl(pools, type, ctx) {
+  const DBG = process.env.DEBUG_TVL;
   const bal = await readBalances(pools, type, ctx);
+  let t0 = Date.now();
   const prices = pricesFromBalances({ pools, bal, anchors: ctx.anchors });
+  if (DBG) console.error(`    [tvl] pricesFromBalances ${((Date.now()-t0)/1000).toFixed(1)}s`);
   let computable = 0; const survivors = [];
   for (const p of pools) { const b = bal.get(p.key); if (!b) continue; const v = poolValueEth({ token0:p.token0, token1:p.token1, bal0:b.b0, bal1:b.b1, prices }); if (v != null) { computable++; if (v * ctx.ethUsd >= THRESHOLD_USD) survivors.push(p); } }
   return { computable, survivors, pricedTokens: [...prices.values()].filter(x=>x!=null).length };

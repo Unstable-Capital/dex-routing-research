@@ -9,10 +9,12 @@ import 'dotenv/config';
 process.on('unhandledRejection', () => {});
 process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
 import fs from 'fs';
-import { ADAPTERS, buildContext, discover, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
+import { ADAPTERS as ALL_ADAPTERS, buildContext, discover, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
 
 const DIR = '/tmp/bench'; fs.mkdirSync(DIR, { recursive: true });
 const stage = process.argv[2] || 'all';
+const only = process.argv[3]; // optional adapter key → benchmark just that one (focused/fast)
+const ADAPTERS = only ? ALL_ADAPTERS.filter(a => a.key === only) : ALL_ADAPTERS;
 const rss = () => { if (global.gc) global.gc(); return process.memoryUsage().rss; };
 const t = () => Date.now();
 
@@ -30,10 +32,12 @@ async function doDiscover() {
   console.log(`TOTAL discover: ${total.toFixed(1)}s`);
   return total;
 }
+const SAMPLE = process.env.BENCH_SAMPLE ? Number(process.env.BENCH_SAMPLE) : 0; // limit pools/adapter for fast sweeps
 async function doTvl() {
   let total = 0;
   for (const a of ADAPTERS) {
-    const pools = JSON.parse(fs.readFileSync(`${DIR}/pools_${a.key}.json`));
+    let pools = JSON.parse(fs.readFileSync(`${DIR}/pools_${a.key}.json`));
+    if (SAMPLE) pools = pools.slice(0, SAMPLE);
     const t0 = t(); const r = await computeTvl(pools, a.type, ctx); const s = (t() - t0) / 1000; total += s;
     fs.writeFileSync(`${DIR}/surv_${a.key}.json`, JSON.stringify(r.survivors));
     sig[a.key] = { ...(sig[a.key]||{}), comp: r.computable, surv: r.survivors.length };

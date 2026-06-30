@@ -10,3 +10,4 @@ getReserves). warm is cheap.
 | iter | target stage | idea | result | discover | tvl | warm | commit |
 |---|---|---|---|---|---|---|---|
 | 0 | — | **baseline** | — | 373.3s | 216.6s | 10.3s | 19fd6c2 |
+| 1 | tvl (reserves) | getStorageAt(slot8) vs getReserves | **1.6x** read (30.3k→51.7k/s, min-of-6); surv 4542✓ | — | -~25s | — | (this) |
