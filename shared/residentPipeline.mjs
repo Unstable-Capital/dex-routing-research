@@ -293,11 +293,29 @@ async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
   return { computable, survivors, pricedTokens: ANCH.size + ttPrice.size };
 }
 
-// ---- WARM ----  (needs dex-lib pricing instance, passed in)
+// ---- WARM ----
+// opt#11: a V2 pool is "warm" the instant we hold its reserves (resident from TVL) — the
+// quote is a local constant-product computation, no RPC. Verified bit-exact against
+// dex-lib quoteSpecificPool for every 0.3%-fee fork (UniV2/Sushi/Shiba/Verse/DefiSwap:
+// 0 mismatches). Forks with a different/unknown fee (Supernova) and all V3 fall back to
+// dex-lib. This makes the resident universe self-contained for the bulk of survivors.
+const V2_FEE = new Map([['UniswapV2', [997n, 1000n]], ['SushiSwap', [997n, 1000n]], ['ShibaSwap', [997n, 1000n]], ['Verse', [997n, 1000n]], ['DefiSwap', [997n, 1000n]]]);
 export async function warmSurvivors(survivors, key, pricing, ctx) {
   const { decCache } = ctx; const decOf = t => decCache.get(t.toLowerCase()) ?? 18;
   let ok = 0, fail = 0;
-  await pMap(survivors, async p => {
+  if (V2_FEE.has(key)) { // local constant-product warm from resident reserves
+    const [num, den] = V2_FEE.get(key);
+    const res = (loadDisc('v2res_' + key) || {}).res || {};
+    for (const p of survivors) {
+      const rc = res[p.address.toLowerCase()]; if (!rc) { fail++; continue; }
+      const ci = rc.indexOf(','); const r0 = BigInt(rc.slice(0, ci)), r1 = BigInt(rc.slice(ci + 1));
+      const amountIn = 10n ** BigInt(decOf(p.token0));
+      const out = (r0 > 0n && r1 > 0n) ? (amountIn * num * r1) / (r0 * den + amountIn * num) : 0n;
+      if (out > 0n) ok++; else fail++;
+    }
+    return { ok, fail };
+  }
+  await pMap(survivors, async p => { // V3 + unknown-fee forks → dex-lib
     try {
       const q = await pricing.quoteSpecificPool({ chain:'mainnet', srcToken:{address:p.token0,decimals:decOf(p.token0)}, destToken:{address:p.token1,decimals:decOf(p.token1)}, amounts:[0n, 10n**BigInt(decOf(p.token0))], blockNumber: BLOCK, poolAddress: p.address, dexKeys:[key] });
       if (q.some(x => Array.isArray(x.prices) && x.prices.length === 2 && BigInt(x.prices[1]||0) > 0n)) ok++; else fail++;
