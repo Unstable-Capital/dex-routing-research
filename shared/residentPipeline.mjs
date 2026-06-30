@@ -191,7 +191,7 @@ async function readBalances(pools, type, ctx) {
   const { decCache } = ctx;
   const DBG = process.env.DEBUG_TVL; let t0 = Date.now();
   const need = [...new Set(pools.flatMap(p=>[p.token0,p.token1]).map(t=>t.toLowerCase()).filter(t=>!decCache.has(t)))];
-  await pMap(chunk(need, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{let d=18;if(r[k]){try{d=Number(BigInt(r[k]));}catch{}}decCache.set(t,d>0&&d<=36?d:18);}); }, TUNE.tvlConc);
+  await pMap(chunk(need, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{if(!r[k])return; let d;try{d=Number(BigInt(r[k]));}catch{return;} if(d>0&&d<=36)decCache.set(t,d);}); }, TUNE.tvlConc); // only cache SUCCESSFUL reads (a failed read must not poison the persistent cache)
   if (DBG) { console.error(`    [tvl] decimals: ${need.length} tokens ${((Date.now()-t0)/1000).toFixed(1)}s`); t0 = Date.now(); }
   const bal = new Map();
   if (type === 'v2') {
@@ -266,7 +266,7 @@ async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
   if (DBG) console.error(`    [tvl] reserves ${res.size} ${((Date.now()-t0)/1000).toFixed(1)}s`); t0 = Date.now();
   // decimals ONLY for token-token tokens
   const ttArr = [...ttTokens].filter(t => !decCache.has(t));
-  await pMap(chunk(ttArr, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{let d=18;if(r[k]){try{d=Number(BigInt(r[k]));}catch{}}decCache.set(t,d>0&&d<=36?d:18);}); }, TUNE.tvlConc);
+  await pMap(chunk(ttArr, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{if(!r[k])return; let d;try{d=Number(BigInt(r[k]));}catch{return;} if(d>0&&d<=36)decCache.set(t,d);}); }, TUNE.tvlConc); // only cache SUCCESSFUL reads
   if (DBG) console.error(`    [tvl] decimals ${ttArr.length} (tt only) ${((Date.now()-t0)/1000).toFixed(1)}s`);
   // pass: anchor-paired value (×2) + collect token-token price basis
   const survivors = []; let computable = 0; const basis = new Map(); const ttPools = [];
