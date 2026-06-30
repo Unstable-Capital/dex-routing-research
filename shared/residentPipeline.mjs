@@ -23,7 +23,7 @@ const DISC_DIR = process.env.DISC_CACHE_DIR || '/tmp/bench';
 function loadDisc(name) { try { return JSON.parse(fs.readFileSync(`${DISC_DIR}/disc_${name}.json`, 'utf8')); } catch { return null; } }
 function saveDisc(name, obj) { try { fs.mkdirSync(DISC_DIR, { recursive: true }); fs.writeFileSync(`${DISC_DIR}/disc_${name}.json`, JSON.stringify(obj)); } catch {} }
 
-export const BLOCK = 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
+export const BLOCK = process.env.BENCH_BLOCK ? Number(process.env.BENCH_BLOCK) : 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
 const RPC = process.env.RPC_URL_MAINNET;
 
 // ---- TUNABLES (optimizations adjust these / the functions below) ----
@@ -187,7 +187,12 @@ export async function discoverV3Group(adapters) {
 }
 
 // ---- TVL (filter) ----
-async function readBalances(pools, type, ctx) {
+// NOTE: incremental V3 balances (event-driven, like opt#10 for V2) was tried and REVERTED.
+// A two-block backfill test (_test_v3bal.mjs) found 8/12000 pools drift: rebasing /
+// interest-accruing tokens (stETH, aTokens, …) change balanceOf every block via a
+// share-price mechanism with NO pool event and NO Transfer to the pool, so they cannot be
+// tracked incrementally. V3 balances must be re-read in full to stay bit-exact.
+async function readBalances(pools, type, ctx, cacheKey = 'default') {
   const { decCache } = ctx;
   const DBG = process.env.DEBUG_TVL; let t0 = Date.now();
   const need = [...new Set(pools.flatMap(p=>[p.token0,p.token1]).map(t=>t.toLowerCase()).filter(t=>!decCache.has(t)))];
@@ -208,7 +213,7 @@ async function readBalances(pools, type, ctx) {
 export async function computeTvl(pools, type, ctx, key = 'default') {
   if (type === 'v2') return computeTvlV2Fast(pools, ctx, key);
   const DBG = process.env.DEBUG_TVL;
-  const bal = await readBalances(pools, type, ctx);
+  const bal = await readBalances(pools, type, ctx, key);
   let t0 = Date.now();
   const prices = pricesFromBalances({ pools, bal, anchors: ctx.anchors });
   if (DBG) console.error(`    [tvl] pricesFromBalances ${((Date.now()-t0)/1000).toFixed(1)}s`);
