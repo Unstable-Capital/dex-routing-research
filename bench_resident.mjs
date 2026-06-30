@@ -9,7 +9,7 @@ import 'dotenv/config';
 process.on('unhandledRejection', () => {});
 process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
 import fs from 'fs';
-import { ADAPTERS as ALL_ADAPTERS, buildContext, discover, discoverV3Group, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
+import { ADAPTERS as ALL_ADAPTERS, buildContext, discover, discoverV3Group, computeTvl, warmSurvivors, saveDecCache } from './shared/residentPipeline.mjs';
 
 const DIR = '/tmp/bench'; fs.mkdirSync(DIR, { recursive: true });
 const stage = process.argv[2] || 'all';
@@ -46,6 +46,7 @@ async function doTvl() {
     console.log(`  tvl ${a.key.padEnd(14)} comp ${r.computable.toLocaleString().padStart(9)} surv ${r.survivors.length.toString().padStart(5)}  ${s.toFixed(1)}s`);
   }
   console.log(`TOTAL tvl: ${total.toFixed(1)}s`);
+  saveDecCache(ctx); // persist immutable decimals for warm starts
   return total;
 }
 async function doWarm() {

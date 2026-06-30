@@ -1,7 +1,19 @@
 // Optimizable resident-universe pipeline for lazy adapters (discover → TVL → warm).
 // Tunables at TOP. This file is the optimization target; bench_resident.mjs times it.
 import { ethers } from 'ethers';
+import fs from 'fs';
 import { buildAnchors, pricesFromBalances, poolValueEth, ANCHORS } from './ethPricing.js';
+
+// Persistent ERC20 decimals cache. decimals() is immutable, so once read it never
+// needs reading again — on a warm start this eliminates the ~55k+ decimals eth_calls
+// (each one EVM execution = reth CPU), which is pure waste on a resident universe.
+const DEC_CACHE_FILE = process.env.DEC_CACHE_FILE || '/tmp/bench/decimals.json';
+function loadDecCache(decCache) {
+  try { const o = JSON.parse(fs.readFileSync(DEC_CACHE_FILE, 'utf8')); for (const [k, v] of Object.entries(o)) decCache.set(k, v); } catch {}
+}
+export function saveDecCache(ctx) {
+  try { fs.mkdirSync(DEC_CACHE_FILE.replace(/\/[^/]+$/, ''), { recursive: true }); fs.writeFileSync(DEC_CACHE_FILE, JSON.stringify(Object.fromEntries(ctx.decCache))); } catch {}
+}
 
 export const BLOCK = 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
 const RPC = process.env.RPC_URL_MAINNET;
@@ -67,6 +79,7 @@ export async function buildContext() {
   const provider = new ethers.JsonRpcProvider(RPC);
   const anchors = await buildAnchors({ provider, block: BLOCK });
   const decCache = new Map(); Object.entries({ [ANCHORS.WETH]:18,[ANCHORS.USDC]:6,[ANCHORS.USDT]:6,[ANCHORS.DAI]:18,[ANCHORS.WBTC]:8 }).forEach(([a,d])=>decCache.set(a.toLowerCase(),d));
+  loadDecCache(decCache); // warm start: reuse immutable decimals from prior runs
   return { provider, anchors, ethUsd: anchors.ethUsd, decCache };
 }
 

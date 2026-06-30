@@ -21,3 +21,4 @@ getReserves). warm is cheap.
 ## Cumulative (opts #1,2,3,7) — counts preserved exactly
 - discover 373.3s -> 179.7s (2.1x);  tvl 216.6s -> ~30s (7x);  warm 10.3s;  TOTAL ~600s -> ~220s (~2.7x)
 - Dominant remaining: V3 getLogs ~146s (reth bloom-scan bound; fix = reth log index, infra-side)
+| 8 | tvl (decimals) | persistent file-backed decimals cache (immutable) — skip ~55k decimals() eth_calls on warm start | UniV3 tvl warm 4.0->2.9s (~28%); surv identical 1613. Scales to all adapters; cuts reth CPU | -1.1s/adapter warm | | | (this) |
