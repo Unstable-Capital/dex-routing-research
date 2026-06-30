@@ -31,3 +31,23 @@ getReserves). warm is cheap.
 | fix | discover/tvl (V2 forks) | per-factory storage-layout auto-detection (allPairs slot + pair token/reserve slots) vs eth_call ground truth | BUG: opt#3 hardcoded slot 3 -> SushiSwap (slot 4) & all non-UniV2 forks gave ALL-ZERO pools, comp 0. Fixed: SushiSwap 0->155 survivors. UniV2 unaffected (4435) | correctness | | | (this) |
 | 10 | tvl (reserves) | incremental V2 reserves via Sync events (carry new reserves) — warm refresh updates only traded pools, no re-read of 514k | UniV2 tvl cold 30.1->warm 1.7s (~18x); survivors identical (4435/155). Sync==storage verified 0/3797 mismatch | -28s warm | | | (this) |
 | fix2 | tvl (decimals) | only cache SUCCESSFUL decimals() reads — a failed read no longer poisons the persistent cache as default-18 | BUG (opt#8): transient read failure cached 18 -> mis-valued tokens -> nondeterministic survivors (UniV2 4435<->4454). Fixed: stable 4454 across runs | correctness | | | (this) |
+
+## CORRECTED survivor counts (all adapters, after fork-layout + decimals fixes)
+| adapter | pools | computable | survivors (TVL>$10k) |
+|---|---|---|---|
+| UniswapV2 | 514,528 | 514,020 | 4454 |
+| SushiSwap | 4,721 | 4,660 | 155 (was 0 — bug) |
+| ShibaSwap | 1,045 | 1,031 | 25 (was 0) |
+| Verse | 30 | 30 | 5 (was 0) |
+| DefiSwap | 100 | 100 | 6 (was 0) |
+| RingV2 | 467 | 1 | 0 (1 anchor pool, dead) |
+| Supernova | 52 | 52 | 5 (was 0) |
+| UniswapV3 | 66,226 | 66,013 | 1616 |
+| PancakeswapV3 | 1,138 | 1,126 | 34 |
+| SushiSwapV3 | 837 | 815 | 46 |
+| **TOTAL** | **589,144** | | **~6346** |
+
+## Resident-universe operating model: COLD (build once) vs WARM (maintain)
+- COLD: discover ~158-196s (V3 getLogs, reth-bound) + tvl ~30-82s (reth-load) + warm ~10s
+- WARM/steady-state: discover ~0.2s (opt#9 incremental) + tvl ~2-4s (opt#10 reserves cache + opt#8 decimals) + warm ~10s
+- Steady-state now dominated by the dex-lib WARM stage (~10s). Discover+TVL are near-instant on refresh.
