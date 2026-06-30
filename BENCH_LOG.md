@@ -22,3 +22,9 @@ getReserves). warm is cheap.
 - discover 373.3s -> 179.7s (2.1x);  tvl 216.6s -> ~30s (7x);  warm 10.3s;  TOTAL ~600s -> ~220s (~2.7x)
 - Dominant remaining: V3 getLogs ~146s (reth bloom-scan bound; fix = reth log index, infra-side)
 | 8 | tvl (decimals) | persistent file-backed decimals cache (immutable) — skip ~55k decimals() eth_calls on warm start | UniV3 tvl warm 4.0->2.9s (~28%); surv identical 1613. Scales to all adapters; cuts reth CPU | -1.1s/adapter warm | | | (this) |
+| 9 | discover (all) | incremental discovery: cache pools+last-block, scan only NEW blocks/pairs on re-run (topology immutable, sets append-only) | V3 discover warm 99.8->0.1s (~1000x); V2 ~12->0.1s; counts identical (66226/4721). Cold unchanged | -~158s warm-start | | | (this) |
+
+### opt#9 note: steady-state vs cold
+- Resident universe = built ONCE (cold ~158s discover), then MAINTAINED incrementally.
+- Warm/steady-state discover: ~0.2s total (V3 99.8->0.1, V2 12->0.1). Counts identical.
+- Production (advancing block): scans only blocks since last run (~seconds for minute-scale refresh).

@@ -15,6 +15,14 @@ export function saveDecCache(ctx) {
   try { fs.mkdirSync(DEC_CACHE_FILE.replace(/\/[^/]+$/, ''), { recursive: true }); fs.writeFileSync(DEC_CACHE_FILE, JSON.stringify(Object.fromEntries(ctx.decCache))); } catch {}
 }
 
+// Incremental-discovery state. A pool's topology (tokens/address) is immutable and
+// pool sets are append-only, so a resident universe is built ONCE then MAINTAINED by
+// scanning only blocks/indices added since the last run. This makes steady-state
+// discovery ~instant — the real operating cost of a long-lived resident universe. (opt#9)
+const DISC_DIR = process.env.DISC_CACHE_DIR || '/tmp/bench';
+function loadDisc(name) { try { return JSON.parse(fs.readFileSync(`${DISC_DIR}/disc_${name}.json`, 'utf8')); } catch { return null; } }
+function saveDisc(name, obj) { try { fs.mkdirSync(DISC_DIR, { recursive: true }); fs.writeFileSync(`${DISC_DIR}/disc_${name}.json`, JSON.stringify(obj)); } catch {} }
+
 export const BLOCK = 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
 const RPC = process.env.RPC_URL_MAINNET;
 
@@ -90,16 +98,30 @@ export async function buildContext() {
 const ALLPAIRS_BASE = BigInt(ethers.keccak256('0x' + (3).toString(16).padStart(64, '0')));
 async function discoverV2(a) {
   const N = Number(BigInt((await batchCall([{ to:a.factory, data:SEL.allPairsLength }]))[0]));
-  const addrParts = await pMap(chunk(Array.from({length:N},(_,i)=>i), TUNE.discoverBatch), async b => (await batchStorage(b.map(j=>({to:a.factory, slot:'0x'+(ALLPAIRS_BASE+BigInt(j)).toString(16)})))).map(addrOf), TUNE.discoverConc);
-  const addrs = addrParts.flat().filter(Boolean);
-  const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const items=[]; for(const p of b){items.push({to:p,slot:'0x6'});items.push({to:p,slot:'0x7'});} const r=await batchStorage(items); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
-  return poolParts.flat();
+  // opt#9: allPairs[] is append-only → reuse cached pools, scan only indices [len, N)
+  const cache = loadDisc(a.key);
+  let pools = (cache && cache.len != null && cache.len <= N && Array.isArray(cache.pools)) ? cache.pools : [];
+  const from = pools.length ? cache.len : 0;
+  if (from < N) {
+    const idx = Array.from({ length: N - from }, (_, i) => from + i);
+    const addrParts = await pMap(chunk(idx, TUNE.discoverBatch), async b => (await batchStorage(b.map(j=>({to:a.factory, slot:'0x'+(ALLPAIRS_BASE+BigInt(j)).toString(16)})))).map(addrOf), TUNE.discoverConc);
+    const addrs = addrParts.flat().filter(Boolean);
+    const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const items=[]; for(const p of b){items.push({to:p,slot:'0x6'});items.push({to:p,slot:'0x7'});} const r=await batchStorage(items); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
+    pools = pools.concat(poolParts.flat());
+  }
+  saveDisc(a.key, { block: BLOCK, len: N, pools });
+  return pools;
 }
 async function discoverV3(a) {
-  const ranges = []; for (let f = a.start; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f+TUNE.v3LogChunk-1, BLOCK)]);
-  const chunks = await pMap(ranges, ([from,to]) => rpc('eth_getLogs',[{ address:a.factory, topics:[POOL_CREATED], fromBlock:'0x'+from.toString(16), toBlock:'0x'+to.toString(16) }]), TUNE.v3LogConc);
-  const pools = [];
-  for (const logs of chunks) for (const l of logs) pools.push({ token0:'0x'+l.topics[1].slice(26), token1:'0x'+l.topics[2].slice(26), fee:Number(BigInt(l.topics[3])), address:'0x'+l.data.slice(2+64+24, 2+128), key:'0x'+l.data.slice(2+64+24, 2+128) });
+  const cache = loadDisc(a.key); // opt#9: incremental — scan only blocks since last run
+  let pools = (cache && cache.block != null && Array.isArray(cache.pools)) ? cache.pools.slice() : [];
+  const from = pools.length ? cache.block + 1 : a.start;
+  if (from <= BLOCK) {
+    const ranges = []; for (let f = from; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f+TUNE.v3LogChunk-1, BLOCK)]);
+    const chunks = await pMap(ranges, ([fr,to]) => rpc('eth_getLogs',[{ address:a.factory, topics:[POOL_CREATED], fromBlock:'0x'+fr.toString(16), toBlock:'0x'+to.toString(16) }]), TUNE.v3LogConc);
+    for (const logs of chunks) for (const l of logs) pools.push({ token0:'0x'+l.topics[1].slice(26), token1:'0x'+l.topics[2].slice(26), fee:Number(BigInt(l.topics[3])), address:'0x'+l.data.slice(2+64+24, 2+128), key:'0x'+l.data.slice(2+64+24, 2+128) });
+  }
+  saveDisc(a.key, { block: BLOCK, pools });
   return pools;
 }
 export async function discover(a) { return a.type === 'v2' ? discoverV2(a) : discoverV3(a); }
@@ -111,14 +133,25 @@ export async function discover(a) { return a.type === 'v2' ? discoverV2(a) : dis
 export async function discoverV3Group(adapters) {
   const facMap = new Map(adapters.map(a => [a.factory.toLowerCase(), a.key]));
   const facs = adapters.map(a => a.factory);
-  const start = Math.min(...adapters.map(a => a.start));
-  const ranges = []; for (let f = start; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
   const out = new Map(adapters.map(a => [a.key, []]));
-  const chunks = await pMap(ranges, ([from, to]) => rpc('eth_getLogs', [{ address: facs, topics: [POOL_CREATED], fromBlock: '0x' + from.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
-  for (const logs of chunks) for (const l of logs) {
-    const key = facMap.get(l.address.toLowerCase()); if (!key) continue;
-    out.get(key).push({ token0: '0x' + l.topics[1].slice(26), token1: '0x' + l.topics[2].slice(26), fee: Number(BigInt(l.topics[3])), address: '0x' + l.data.slice(2 + 64 + 24, 2 + 128), key: '0x' + l.data.slice(2 + 64 + 24, 2 + 128) });
+  // opt#9: PoolCreated logs are append-only → reuse cached pools, scan only new blocks.
+  // Cache is keyed by the exact adapter set so a subset call can't corrupt the full group.
+  const cacheName = 'v3group_' + adapters.map(a => a.key).sort().join('-');
+  const cache = loadDisc(cacheName);
+  let from = Math.min(...adapters.map(a => a.start));
+  if (cache && cache.block != null && cache.poolsByKey) {
+    for (const a of adapters) if (cache.poolsByKey[a.key]) out.set(a.key, cache.poolsByKey[a.key].slice());
+    from = cache.block + 1;
   }
+  if (from <= BLOCK) {
+    const ranges = []; for (let f = from; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+    const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ address: facs, topics: [POOL_CREATED], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+    for (const logs of chunks) for (const l of logs) {
+      const key = facMap.get(l.address.toLowerCase()); if (!key) continue;
+      out.get(key).push({ token0: '0x' + l.topics[1].slice(26), token1: '0x' + l.topics[2].slice(26), fee: Number(BigInt(l.topics[3])), address: '0x' + l.data.slice(2 + 64 + 24, 2 + 128), key: '0x' + l.data.slice(2 + 64 + 24, 2 + 128) });
+    }
+  }
+  saveDisc(cacheName, { block: BLOCK, poolsByKey: Object.fromEntries(out) });
   return out;
 }
 
