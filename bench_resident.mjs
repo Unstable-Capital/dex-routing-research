@@ -9,7 +9,7 @@ import 'dotenv/config';
 process.on('unhandledRejection', () => {});
 process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
 import fs from 'fs';
-import { ADAPTERS as ALL_ADAPTERS, buildContext, discover, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
+import { ADAPTERS as ALL_ADAPTERS, buildContext, discover, discoverV3Group, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
 
 const DIR = '/tmp/bench'; fs.mkdirSync(DIR, { recursive: true });
 const stage = process.argv[2] || 'all';
@@ -23,11 +23,12 @@ const sig = {}; const times = {};
 
 async function doDiscover() {
   let total = 0;
-  for (const a of ADAPTERS) {
-    const t0 = t(); const pools = await discover(a); const s = (t() - t0) / 1000; total += s;
-    fs.writeFileSync(`${DIR}/pools_${a.key}.json`, JSON.stringify(pools));
-    sig[a.key] = { ...(sig[a.key]||{}), pools: pools.length }; times[a.key] = { ...(times[a.key]||{}), discover: +s.toFixed(1) };
-    console.log(`  discover ${a.key.padEnd(14)} ${pools.length.toLocaleString().padStart(9)} pools  ${s.toFixed(1)}s`);
+  const save = (k, pools, s) => { fs.writeFileSync(`${DIR}/pools_${k}.json`, JSON.stringify(pools)); sig[k] = { ...(sig[k]||{}), pools: pools.length }; times[k] = { ...(times[k]||{}), discover: +s.toFixed(1) }; console.log(`  discover ${k.padEnd(14)} ${pools.length.toLocaleString().padStart(9)} pools  ${s.toFixed(1)}s`); };
+  const v2 = ADAPTERS.filter(a => a.type === 'v2'), v3 = ADAPTERS.filter(a => a.type === 'v3');
+  for (const a of v2) { const t0 = t(); const pools = await discover(a); const s = (t() - t0) / 1000; total += s; save(a.key, pools, s); }
+  if (v3.length) { // opt#7: all V3 factories in one multi-address getLogs scan
+    const t0 = t(); const res = await discoverV3Group(v3); const s = (t() - t0) / 1000; total += s;
+    for (const a of v3) save(a.key, res.get(a.key), s / v3.length); // shared scan; split time for display
   }
   console.log(`TOTAL discover: ${total.toFixed(1)}s`);
   return total;

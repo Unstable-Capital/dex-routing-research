@@ -16,3 +16,4 @@ getReserves). warm is cheap.
 | 4 | discover (V3) | sweep getLogs chunk/conc | NO IMPROVEMENT — same cfg varies 74-114s (>30% noise) > any gain; reth bloom-scan-bound; kept 500k/32. Fix = reth log index (infra) | (no change) | — | — | revert |
 | 5 | warm | conc 16→48 | NO IMPROVEMENT (10.1 vs 10.3s) — warm is dex-lib per-pool bound, not concurrency-bound. Revert | — | — | (no change) | revert |
 | 6 | discover (all) | run adapters concurrently (DPAR=4) | NO IMPROVEMENT — severe contention: UniV2 12->177s, RingV2 0.2->37.8s (reth shared bottleneck, oversubscribed). Revert, keep sequential | (worse) | | | revert |
+| 7 | discover (V3) | one multi-address getLogs for all 3 V3 factories (shared bloom scan, 13M vs 30M block-scans) | combined 189 vs 216s (~12%); counts exact (66226/1138/837); modest - 66k-log payload dominates | -~27s | | | (this) |

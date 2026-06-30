@@ -84,6 +84,24 @@ async function discoverV3(a) {
 }
 export async function discover(a) { return a.type === 'v2' ? discoverV2(a) : discoverV3(a); }
 
+// opt#7: discover ALL V3 factories in ONE multi-address getLogs (they share the
+// PoolCreated topic). reth scans each block's bloom ONCE for all factories instead of
+// once per adapter → V3 discover ≈ max(single scan) not sum. Separates pools by
+// log.address. Returns Map(adapterKey -> pools).
+export async function discoverV3Group(adapters) {
+  const facMap = new Map(adapters.map(a => [a.factory.toLowerCase(), a.key]));
+  const facs = adapters.map(a => a.factory);
+  const start = Math.min(...adapters.map(a => a.start));
+  const ranges = []; for (let f = start; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+  const out = new Map(adapters.map(a => [a.key, []]));
+  const chunks = await pMap(ranges, ([from, to]) => rpc('eth_getLogs', [{ address: facs, topics: [POOL_CREATED], fromBlock: '0x' + from.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+  for (const logs of chunks) for (const l of logs) {
+    const key = facMap.get(l.address.toLowerCase()); if (!key) continue;
+    out.get(key).push({ token0: '0x' + l.topics[1].slice(26), token1: '0x' + l.topics[2].slice(26), fee: Number(BigInt(l.topics[3])), address: '0x' + l.data.slice(2 + 64 + 24, 2 + 128), key: '0x' + l.data.slice(2 + 64 + 24, 2 + 128) });
+  }
+  return out;
+}
+
 // ---- TVL (filter) ----
 async function readBalances(pools, type, ctx) {
   const { decCache } = ctx;
