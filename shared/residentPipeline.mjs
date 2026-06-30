@@ -1,0 +1,104 @@
+// Optimizable resident-universe pipeline for lazy adapters (discover → TVL → warm).
+// Tunables at TOP. This file is the optimization target; bench_resident.mjs times it.
+import { ethers } from 'ethers';
+import { buildAnchors, pricesFromBalances, poolValueEth, ANCHORS } from './ethPricing.js';
+
+export const BLOCK = 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
+const RPC = process.env.RPC_URL_MAINNET;
+
+// ---- TUNABLES (optimizations adjust these / the functions below) ----
+export const TUNE = {
+  discoverBatch: 800,     // eth_calls per JSON-RPC batch (discover)
+  discoverConc: 32,       // concurrent batches (discover)
+  tvlBatch: 800,          // eth_calls per batch (tvl)
+  tvlConc: 32,            // concurrent batches (tvl)
+  v3LogChunk: 500_000,    // getLogs block window (v3 discover)
+  v3LogConc: 32,          // concurrent getLogs (v3 discover)
+};
+
+export const ADAPTERS = [
+  { key: 'UniswapV2',     factory: '0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f', type: 'v2' },
+  { key: 'SushiSwap',     factory: '0xc0aee478e3658e2610c5f7a4a2e1777ce9e4f2ac', type: 'v2' },
+  { key: 'ShibaSwap',     factory: '0x115934131916c8b277dd010ee02de363c09d037c', type: 'v2' },
+  { key: 'Verse',         factory: '0xee3e9e46e34a27dc755a63e2849c9913ee1a06e2', type: 'v2' },
+  { key: 'DefiSwap',      factory: '0x9deb29c9a4c7a88a3c0257393b7f3335338d9a9d', type: 'v2' },
+  { key: 'RingV2',        factory: '0xeb2a625b704d73e82946d8d026e1f588eed06416', type: 'v2' },
+  { key: 'Supernova',     factory: '0x44b7fbd4d87149efa5347c451e74b9fd18e89c55', type: 'v2' },
+  { key: 'UniswapV3',     factory: '0x1f98431c8ad98523631ae4a59f267346ea31f984', type: 'v3', start: 12369621 },
+  { key: 'PancakeswapV3', factory: '0x0bfbcf9fa4f9c56b0f40a671ad40e0805a091865', type: 'v3', start: 16950686 },
+  { key: 'SushiSwapV3',   factory: '0xbaceb8ec6b9355dfc0269c18bac9d6e2bdc29c4f', type: 'v3', start: 16955547 },
+];
+
+const POOL_CREATED = '0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118';
+const SEL = { allPairsLength:'0x574f2ba3', allPairs:'0x1e3dd18b', token0:'0x0dfe1681', token1:'0xd21220a7', getReserves:'0x0902f1ac', decimals:'0x313ce567', balanceOf:'0x70a08231' };
+const u256 = n => BigInt(n).toString(16).padStart(64, '0');
+const addrArg = a => a.slice(2).toLowerCase().padStart(64, '0');
+const addrOf = ret => (ret && ret.length >= 66) ? '0x' + ret.slice(26, 66) : null;
+
+let rpcId = 1;
+async function rpc(method, params) { const r = await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ jsonrpc:'2.0', id: rpcId++, method, params }) }); const j = await r.json(); if (j.error) throw new Error(j.error.message); return j.result; }
+async function batchCall(calls) {
+  const body = calls.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_call', params:[{ to:c.to, data:c.data }, BLOCK_HEX] }));
+  const j = await (await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })).json();
+  const out = new Array(calls.length); for (const it of j) out[it.id] = it.error ? null : it.result; return out;
+}
+async function pMap(items, fn, conc) { const out = new Array(items.length); let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } })); return out; }
+const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
+
+export async function buildContext() {
+  const provider = new ethers.JsonRpcProvider(RPC);
+  const anchors = await buildAnchors({ provider, block: BLOCK });
+  const decCache = new Map(); Object.entries({ [ANCHORS.WETH]:18,[ANCHORS.USDC]:6,[ANCHORS.USDT]:6,[ANCHORS.DAI]:18,[ANCHORS.WBTC]:8 }).forEach(([a,d])=>decCache.set(a.toLowerCase(),d));
+  return { provider, anchors, ethUsd: anchors.ethUsd, decCache };
+}
+
+// ---- DISCOVER ----
+async function discoverV2(a) {
+  const N = Number(BigInt((await batchCall([{ to:a.factory, data:SEL.allPairsLength }]))[0]));
+  const addrParts = await pMap(chunk(Array.from({length:N},(_,i)=>i), TUNE.discoverBatch), async b => (await batchCall(b.map(j=>({to:a.factory,data:SEL.allPairs+u256(j)})))).map(addrOf), TUNE.discoverConc);
+  const addrs = addrParts.flat().filter(Boolean);
+  const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const calls=[]; for(const p of b){calls.push({to:p,data:SEL.token0});calls.push({to:p,data:SEL.token1});} const r=await batchCall(calls); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
+  return poolParts.flat();
+}
+async function discoverV3(a) {
+  const ranges = []; for (let f = a.start; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f+TUNE.v3LogChunk-1, BLOCK)]);
+  const chunks = await pMap(ranges, ([from,to]) => rpc('eth_getLogs',[{ address:a.factory, topics:[POOL_CREATED], fromBlock:'0x'+from.toString(16), toBlock:'0x'+to.toString(16) }]), TUNE.v3LogConc);
+  const pools = [];
+  for (const logs of chunks) for (const l of logs) pools.push({ token0:'0x'+l.topics[1].slice(26), token1:'0x'+l.topics[2].slice(26), fee:Number(BigInt(l.topics[3])), address:'0x'+l.data.slice(2+64+24, 2+128), key:'0x'+l.data.slice(2+64+24, 2+128) });
+  return pools;
+}
+export async function discover(a) { return a.type === 'v2' ? discoverV2(a) : discoverV3(a); }
+
+// ---- TVL (filter) ----
+async function readBalances(pools, type, ctx) {
+  const { decCache } = ctx;
+  const need = [...new Set(pools.flatMap(p=>[p.token0,p.token1]).map(t=>t.toLowerCase()).filter(t=>!decCache.has(t)))];
+  await pMap(chunk(need, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{let d=18;if(r[k]){try{d=Number(BigInt(r[k]));}catch{}}decCache.set(t,d>0&&d<=36?d:18);}); }, TUNE.tvlConc);
+  const bal = new Map();
+  if (type === 'v2') {
+    await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r=await batchCall(b.map(p=>({to:p.address,data:SEL.getReserves}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<130)return; bal.set(p.key,{b0:Number(BigInt('0x'+x.slice(2,66)))/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number(BigInt('0x'+x.slice(66,130)))/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
+  } else {
+    await pMap(chunk(pools, TUNE.tvlBatch/2 | 0), async b => { const calls=[]; for(const p of b){calls.push({to:p.token0,data:SEL.balanceOf+addrArg(p.address)});calls.push({to:p.token1,data:SEL.balanceOf+addrArg(p.address)});} const r=await batchCall(calls); b.forEach((p,k)=>{const a0=r[2*k],a1=r[2*k+1]; let q0=0n,q1=0n; if(a0){try{q0=BigInt(a0);}catch{}} if(a1){try{q1=BigInt(a1);}catch{}} bal.set(p.key,{b0:Number(q0)/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number(q1)/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
+  }
+  return bal;
+}
+export async function computeTvl(pools, type, ctx) {
+  const bal = await readBalances(pools, type, ctx);
+  const prices = pricesFromBalances({ pools, bal, anchors: ctx.anchors });
+  let computable = 0; const survivors = [];
+  for (const p of pools) { const b = bal.get(p.key); if (!b) continue; const v = poolValueEth({ token0:p.token0, token1:p.token1, bal0:b.b0, bal1:b.b1, prices }); if (v != null) { computable++; if (v * ctx.ethUsd >= THRESHOLD_USD) survivors.push(p); } }
+  return { computable, survivors, pricedTokens: [...prices.values()].filter(x=>x!=null).length };
+}
+
+// ---- WARM ----  (needs dex-lib pricing instance, passed in)
+export async function warmSurvivors(survivors, key, pricing, ctx) {
+  const { decCache } = ctx; const decOf = t => decCache.get(t.toLowerCase()) ?? 18;
+  let ok = 0, fail = 0;
+  await pMap(survivors, async p => {
+    try {
+      const q = await pricing.quoteSpecificPool({ chain:'mainnet', srcToken:{address:p.token0,decimals:decOf(p.token0)}, destToken:{address:p.token1,decimals:decOf(p.token1)}, amounts:[0n, 10n**BigInt(decOf(p.token0))], blockNumber: BLOCK, poolAddress: p.address, dexKeys:[key] });
+      if (q.some(x => Array.isArray(x.prices) && x.prices.length === 2 && BigInt(x.prices[1]||0) > 0n)) ok++; else fail++;
+    } catch { fail++; }
+  }, 16);
+  return { ok, fail };
+}

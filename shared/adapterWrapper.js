@@ -32,7 +32,7 @@ const ADAPTER_MAP = {
   'SkyConverter':                  { module: (process.env.PARASWAP_DEX_LIB || process.cwd() + '/../paraswap-dex-lib') + '/src/dex/sky-converter/sky-converter.ts', className: 'SkyConverter', dexKey: 'SkyConverter' },
 };
 
-const SKIP_EXCHANGES = new Set(['CurveV2', 'Native', 'AugustusRFQ', 'metric', 'SkyConverter', 'QuickSwapV4', 'EkuboV3']);
+const SKIP_EXCHANGES = new Set(['CurveV2', 'Native', 'AugustusRFQ', 'metric', 'QuickSwapV4', 'EkuboV3']);
 
 // Adapters that need initializePricing() — global pool discovery, slow but cached
 const SLOW_INIT_EXCHANGES = new Set(['FluidDex', 'CurveV1StableNg', 'CurveV1', 'BalancerV3', 'UniswapV4']);

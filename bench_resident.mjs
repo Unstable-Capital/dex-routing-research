@@ -1,0 +1,70 @@
+// Benchmark harness for the resident pipeline. Stage isolation via caching:
+//   tsx bench_resident.mjs discover   → run+time discover for all 10, cache pools
+//   tsx bench_resident.mjs tvl        → load cached pools, run+time TVL, cache survivors
+//   tsx bench_resident.mjs warm       → load cached survivors, run+time warm (dex-lib)
+//   tsx bench_resident.mjs all        → discover→tvl→warm end to end
+// Prints per-adapter + TOTAL stage time and a correctness signature (pool/comp/surv
+// counts). Writes /tmp/bench/<stage>.json for cross-iteration comparison.
+import 'dotenv/config';
+process.on('unhandledRejection', () => {});
+process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
+import fs from 'fs';
+import { ADAPTERS, buildContext, discover, computeTvl, warmSurvivors } from './shared/residentPipeline.mjs';
+
+const DIR = '/tmp/bench'; fs.mkdirSync(DIR, { recursive: true });
+const stage = process.argv[2] || 'all';
+const rss = () => { if (global.gc) global.gc(); return process.memoryUsage().rss; };
+const t = () => Date.now();
+
+const ctx = await buildContext();
+const sig = {}; const times = {};
+
+async function doDiscover() {
+  let total = 0;
+  for (const a of ADAPTERS) {
+    const t0 = t(); const pools = await discover(a); const s = (t() - t0) / 1000; total += s;
+    fs.writeFileSync(`${DIR}/pools_${a.key}.json`, JSON.stringify(pools));
+    sig[a.key] = { ...(sig[a.key]||{}), pools: pools.length }; times[a.key] = { ...(times[a.key]||{}), discover: +s.toFixed(1) };
+    console.log(`  discover ${a.key.padEnd(14)} ${pools.length.toLocaleString().padStart(9)} pools  ${s.toFixed(1)}s`);
+  }
+  console.log(`TOTAL discover: ${total.toFixed(1)}s`);
+  return total;
+}
+async function doTvl() {
+  let total = 0;
+  for (const a of ADAPTERS) {
+    const pools = JSON.parse(fs.readFileSync(`${DIR}/pools_${a.key}.json`));
+    const t0 = t(); const r = await computeTvl(pools, a.type, ctx); const s = (t() - t0) / 1000; total += s;
+    fs.writeFileSync(`${DIR}/surv_${a.key}.json`, JSON.stringify(r.survivors));
+    sig[a.key] = { ...(sig[a.key]||{}), comp: r.computable, surv: r.survivors.length };
+    times[a.key] = { ...(times[a.key]||{}), tvl: +s.toFixed(1) };
+    console.log(`  tvl ${a.key.padEnd(14)} comp ${r.computable.toLocaleString().padStart(9)} surv ${r.survivors.length.toString().padStart(5)}  ${s.toFixed(1)}s`);
+  }
+  console.log(`TOTAL tvl: ${total.toFixed(1)}s`);
+  return total;
+}
+async function doWarm() {
+  const { createPricingSystem } = await import('./shared/pricingHelperWrapper.js');
+  const pricing = await createPricingSystem({ mainnet: process.env.RPC_URL_MAINNET });
+  await pricing.initAll({ chain: 'mainnet' });
+  const r0 = rss(); let total = 0, totWarm = 0;
+  for (const a of ADAPTERS) {
+    const survivors = JSON.parse(fs.readFileSync(`${DIR}/surv_${a.key}.json`));
+    const t0 = t(); const r = await warmSurvivors(survivors, a.key, pricing, ctx); const s = (t() - t0) / 1000; total += s; totWarm += r.ok;
+    sig[a.key] = { ...(sig[a.key]||{}), warm: r.ok }; times[a.key] = { ...(times[a.key]||{}), warm: +s.toFixed(1) };
+    console.log(`  warm ${a.key.padEnd(14)} ok ${r.ok.toString().padStart(5)} fail ${r.fail.toString().padStart(5)}  ${s.toFixed(1)}s`);
+  }
+  const ramMB = (rss() - r0) / 1024 / 1024;
+  console.log(`TOTAL warm: ${total.toFixed(1)}s, ${totWarm} pools warm, ${ramMB.toFixed(1)} MB`);
+  return total;
+}
+
+let secs = 0;
+if (stage === 'discover' || stage === 'all') secs += await doDiscover();
+if (stage === 'tvl' || stage === 'all') secs += await doTvl();
+if (stage === 'warm' || stage === 'all') secs += await doWarm();
+
+const out = { stage, secs: +secs.toFixed(1), sig, times, ts: 'n/a' };
+fs.writeFileSync(`${DIR}/${stage}.json`, JSON.stringify(out, null, 1));
+console.log(`\n=== STAGE '${stage}' TOTAL: ${secs.toFixed(1)}s ===  (signature+times → ${DIR}/${stage}.json)`);
+process.exit(0);
