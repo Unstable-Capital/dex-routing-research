@@ -40,17 +40,24 @@ const addrArg = a => a.slice(2).toLowerCase().padStart(64, '0');
 const addrOf = ret => (ret && ret.length >= 66) ? '0x' + ret.slice(26, 66) : null;
 
 let rpcId = 1;
-async function rpc(method, params) { const r = await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify({ jsonrpc:'2.0', id: rpcId++, method, params }) }); const j = await r.json(); if (j.error) throw new Error(j.error.message); return j.result; }
+// resilient POST: retry transient network/node errors (prevents silent crashes on
+// long runs). Returns parsed JSON or throws after `tries`.
+async function post(body, tries = 4) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) });
+      return await r.json();
+    } catch (e) { if (i === tries - 1) throw e; await new Promise(res => setTimeout(res, 150 * (i + 1))); }
+  }
+}
+async function rpc(method, params) { const j = await post({ jsonrpc:'2.0', id: rpcId++, method, params }); if (j.error) throw new Error(j.error.message); return j.result; }
 async function batchCall(calls) {
-  const body = calls.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_call', params:[{ to:c.to, data:c.data }, BLOCK_HEX] }));
-  const j = await (await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })).json();
+  const j = await post(calls.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_call', params:[{ to:c.to, data:c.data }, BLOCK_HEX] })));
   const out = new Array(calls.length); for (const it of j) out[it.id] = it.error ? null : it.result; return out;
 }
-// JSON-RPC batch of eth_getStorageAt — items: [{to, slot}]. Direct state-trie read,
-// no EVM execution → faster than the equivalent eth_call.
+// JSON-RPC batch of eth_getStorageAt — direct state-trie read, no EVM execution.
 async function batchStorage(items) {
-  const body = items.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_getStorageAt', params:[c.to, c.slot, BLOCK_HEX] }));
-  const j = await (await fetch(RPC, { method:'POST', headers:{'content-type':'application/json'}, body: JSON.stringify(body) })).json();
+  const j = await post(items.map((c, i) => ({ jsonrpc:'2.0', id:i, method:'eth_getStorageAt', params:[c.to, c.slot, BLOCK_HEX] })));
   const out = new Array(items.length); for (const it of j) out[it.id] = it.error ? null : it.result; return out;
 }
 async function pMap(items, fn, conc) { const out = new Array(items.length); let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } })); return out; }
