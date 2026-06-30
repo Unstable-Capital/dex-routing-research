@@ -67,21 +67,33 @@ Per-adapter steady-state (warm caches): **UniV2 full pipeline 2.7s** (discover 0
 - opt#4 V3 getLogs chunk tuning, opt#5 warm conc, opt#6 parallel adapters, opt#12 V3 warm
   conc sweep, opt#13 Multicall3 for V3 balanceOf — all within reth-load noise.
 
-## Remaining bottlenecks — both V3, blocked by infra or correctness risk
+## Remaining bottlenecks — all V3, each EMPIRICALLY tested and closed
+
+Every V3 lever was implemented/probed and validated with data, not just hypothesized:
 
 1. **Cold V3 discover (getLogs, ~150–196s)** — reth bloom-scan bound (cost ∝ blocks
-   scanned, not result count). Tried chunk-tuning, full-range, parallel, combined — all
-   noise. **Fix = reth log index (infrastructure)**, not app code.
-2. **Steady-state V3 tvl (balanceOf, ~13–28s)** — V3 has no Sync-equivalent that carries
-   balances; balances change via Swap/Mint/Burn/Collect/Flash AND donations/rebasing.
-   Event-driven incremental would be fast but risks stale balances on edge cases (a TVL
-   filter must not silently misclassify). Safe version needs incremental + periodic full
-   re-scan. getStorageAt impossible (ERC20 balance slot not standardized); anchor-side ×2
-   inaccurate for concentrated liquidity; Multicall3 no faster.
-3. **Steady-state V3 warm (dex-lib, ~7s)** — self-pricing V3 requires exact tick-crossing
-   SwapMath to match dex-lib bit-exactly (1-token input can cross ticks in shallow pools).
-   High effort, high correctness risk.
+   scanned, not result count). Tested chunk-tuning (opt#4), full-range, parallel adapters
+   (opt#6), combined multi-address (opt#7, ~12%) — same config varies >30% run-to-run, so
+   tuning gains are below noise. **Fix = reth log index (infrastructure)**, not app code.
+   V3 has no enumerable pool list, so getLogs is the only on-chain enumeration.
 
-The V2 family is fully optimized. The V3 levers above each require either infrastructure
-(reth log index) or carry correctness risk that fails the "smoke test to correctness" bar
-for an autonomous run — they are the deliberate next steps, not safe to ship unattended.
+2. **Steady-state V3 tvl (balanceOf, ~13–28s)** — opt#14 implemented event-driven
+   incremental balances (Mint/Swap/Burn/Collect/Flash/CollectProtocol) and a two-block
+   backfill test. **Result: 8/12000 pools drift** — rebasing/interest-accruing tokens
+   (stETH, aTokens) change balanceOf every block via a share-price mechanism with NO pool
+   event and NO Transfer to the pool. Fundamentally untrackable; **not bit-exact →
+   reverted.** getStorageAt impossible (balance slot not standardized), Multicall3 no
+   faster (opt#13), anchor-side ×2 inaccurate for concentrated liquidity. V3 must full-read.
+
+3. **Steady-state V3 warm (dex-lib, ~7s)** — opt#15 probed in-tick spot quotes (slot0
+   sqrtPriceX96) vs dex-lib: 81% within 1% (in-tick), 19% diverge up to 6.5× (1-token
+   crosses ticks). Bit-exact self-warm needs the full UniV3 quoter (integer computeSwapStep
+   + tick-bitmap navigation + per-tick liquidityNet reads, ~200 lines) to replicate what
+   dex-lib already does. Poor ROI + high risk for a 7s stage → **not pursued.**
+
+**Conclusion:** the V2 family is fully optimized (steady-state ~3s for 521k pools). All
+three V3 levers are now closed with evidence: cold discover is infrastructure-bound (reth
+log index), and steady-state tvl/warm cannot be made incrementally bit-exact (rebasing
+tokens / full tick math). There is no remaining safe, correctness-preserving app-level
+improvement — the next gains require the reth log index (infra) or accepting a non-bit-exact
+filter approximation.
