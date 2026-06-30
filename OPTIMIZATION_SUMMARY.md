@@ -104,3 +104,16 @@ only remaining cost is the one-time cold build (V3 getLogs), which is at the ret
 floor — reth 2.2.0 has no log index to enable, V3 has no enumerable list, and opt#9 already
 reduces it to a one-time cost. There is no remaining safe, correctness-preserving
 improvement at the application layer or via the installed node's capabilities.
+
+## Residual steady-state cost = harness file-I/O, not pipeline work
+- DEBUG_TVL: of the 1.8s UniV2 tvl warm, **1.5s is reserve-cache deserialization**
+  (JSON.parse of a 33.8MB cache + BigInt-parsing 514k exact reserves). The Sync delta
+  is empty at the same block; the valuation pass is ~0.3s.
+- This is a CROSS-PROCESS artifact: each `tsx` invocation reloads caches from disk.
+  A resident in-RAM process (the actual deployment model for a 'resident in-memory
+  pool universe') holds this state in RAM and pays the load ONCE at startup, never per
+  refresh. The pipeline's actual incremental work is O(changed pools) ≈ 0 at the head.
+- Reserves must stay exact integers (opt#11 warm is bit-exact), so they can't be cached
+  as lossy floats. The token-token price basis needs anchor-pool reserves, so the global
+  valuation can't skip the load. Reducing it further = binary cache serialization, i.e.
+  optimizing the benchmark harness's I/O, not a discover/filter/warm pipeline stage.
