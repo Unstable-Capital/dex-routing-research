@@ -100,6 +100,7 @@ async function readBalances(pools, type, ctx) {
   return bal;
 }
 export async function computeTvl(pools, type, ctx) {
+  if (type === 'v2') return computeTvlV2Fast(pools, ctx);
   const DBG = process.env.DEBUG_TVL;
   const bal = await readBalances(pools, type, ctx);
   let t0 = Date.now();
@@ -108,6 +109,49 @@ export async function computeTvl(pools, type, ctx) {
   let computable = 0; const survivors = [];
   for (const p of pools) { const b = bal.get(p.key); if (!b) continue; const v = poolValueEth({ token0:p.token0, token1:p.token1, bal0:b.b0, bal1:b.b1, prices }); if (v != null) { computable++; if (v * ctx.ethUsd >= THRESHOLD_USD) survivors.push(p); } }
   return { computable, survivors, pricedTokens: [...prices.values()].filter(x=>x!=null).length };
+}
+
+// V2 fast TVL: constant-product pools are balanced (value0 == value1), so value via
+// the ANCHOR side ×2 (exact) — needs only anchor decimals (known). Token decimals are
+// read ONLY for the ~1.4% token-token pools, not all 505k tokens. (opt#2)
+async function computeTvlV2Fast(pools, ctx) {
+  const DBG = process.env.DEBUG_TVL; const { decCache, ethUsd } = ctx;
+  const ANCH = new Map(); for (const [addr, price] of ctx.anchors.prices) ANCH.set(addr.toLowerCase(), { price, dec: decCache.get(addr.toLowerCase()) ?? 18 });
+  const TH = THRESHOLD_USD, M = (1n << 112n) - 1n;
+  // token-token tokens (topology — no reads)
+  const ttTokens = new Set();
+  for (const p of pools) { const a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); if (!ANCH.has(a) && !ANCH.has(b)) { ttTokens.add(a); ttTokens.add(b); } }
+  // reserves RAW (getStorageAt slot 8)
+  let t0 = Date.now(); const res = new Map();
+  await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r = await batchStorage(b.map(p=>({to:p.address,slot:'0x8'}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<66)return; const s=BigInt(x); res.set(p.key,{r0:s&M,r1:(s>>112n)&M});}); }, TUNE.tvlConc);
+  if (DBG) console.error(`    [tvl] reserves ${res.size} ${((Date.now()-t0)/1000).toFixed(1)}s`); t0 = Date.now();
+  // decimals ONLY for token-token tokens
+  const ttArr = [...ttTokens].filter(t => !decCache.has(t));
+  await pMap(chunk(ttArr, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{let d=18;if(r[k]){try{d=Number(BigInt(r[k]));}catch{}}decCache.set(t,d>0&&d<=36?d:18);}); }, TUNE.tvlConc);
+  if (DBG) console.error(`    [tvl] decimals ${ttArr.length} (tt only) ${((Date.now()-t0)/1000).toFixed(1)}s`);
+  // pass: anchor-paired value (×2) + collect token-token price basis
+  const survivors = []; let computable = 0; const basis = new Map(); const ttPools = [];
+  for (const p of pools) {
+    const rr = res.get(p.key); if (!rr) continue;
+    const a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); const A0 = ANCH.get(a), A1 = ANCH.get(b);
+    if (A0 || A1) {
+      const an = A0 || A1, anchorRaw = A0 ? rr.r0 : rr.r1, otherTok = A0 ? b : a, otherRaw = A0 ? rr.r1 : rr.r0;
+      const anchorValEth = Number(anchorRaw) / 10 ** an.dec * an.price;
+      computable++; if (anchorValEth * 2 * ethUsd >= TH) survivors.push(p);
+      if (ttTokens.has(otherTok)) { const e = basis.get(otherTok); if (!e || anchorValEth > e.av) basis.set(otherTok, { av: anchorValEth, traw: otherRaw }); }
+    } else ttPools.push(p);
+  }
+  // derive token-token token prices from their deepest anchor pool, value tt pools
+  const ttPrice = new Map();
+  for (const [tok, e] of basis) { const f = Number(e.traw) / 10 ** (decCache.get(tok) ?? 18); if (f > 0) ttPrice.set(tok, e.av / f); }
+  for (const p of ttPools) {
+    const rr = res.get(p.key); if (!rr) continue; const a = p.token0.toLowerCase(), b = p.token1.toLowerCase();
+    const p0 = ttPrice.get(a), p1 = ttPrice.get(b); let v = 0, sides = 0;
+    if (p0 != null) { v += p0 * Number(rr.r0) / 10 ** (decCache.get(a) ?? 18); sides++; }
+    if (p1 != null) { v += p1 * Number(rr.r1) / 10 ** (decCache.get(b) ?? 18); sides++; }
+    if (sides > 0) { computable++; const pv = sides === 2 ? v : 2 * v; if (pv * ethUsd >= TH) survivors.push(p); }
+  }
+  return { computable, survivors, pricedTokens: ANCH.size + ttPrice.size };
 }
 
 // ---- WARM ----  (needs dex-lib pricing instance, passed in)
