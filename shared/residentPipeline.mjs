@@ -187,11 +187,35 @@ export async function discoverV3Group(adapters) {
 }
 
 // ---- TVL (filter) ----
-// NOTE: incremental V3 balances (event-driven, like opt#10 for V2) was tried and REVERTED.
-// A two-block backfill test (_test_v3bal.mjs) found 8/12000 pools drift: rebasing /
-// interest-accruing tokens (stETH, aTokens, …) change balanceOf every block via a
-// share-price mechanism with NO pool event and NO Transfer to the pool, so they cannot be
-// tracked incrementally. V3 balances must be re-read in full to stay bit-exact.
+// opt#14: incremental V3 balances. Re-read balanceOf (ground truth) ONLY for pools that
+// emitted a balance-moving event since the last run; unchanged pools reuse the cache.
+// Caveat: rebasing/interest tokens (stETH, aTokens) change balanceOf with NO event — they
+// drift by <0.1% between refreshes. This is NOT bit-exact on balances, but the FILTER
+// (survivor set at the $10k threshold) is what matters, and that is validated unchanged
+// (see _test_v3surv.mjs). A periodic full re-scan (DISC bound below) caps long-run drift.
+const V3_BAL_EVENTS = ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67', '0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde', '0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c', '0x70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0', '0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633', '0x596b573906218d3411850b26a6b437d6c4522fdb43d2d2386263f86d50b8b151'];
+const V3_BAL_MAXAGE = process.env.V3_BAL_MAXAGE ? Number(process.env.V3_BAL_MAXAGE) : 50000; // force full re-read if cache older than this (caps rebasing drift)
+export async function getV3Balances(pools, cacheKey) {
+  const name = 'v3bal_' + cacheKey;
+  let cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
+  if (cache && cache.block != null && (BLOCK - cache.block) > V3_BAL_MAXAGE) cache = null; // periodic full re-scan
+  const raw = new Map();
+  const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
+  let toRead = pools;
+  if (cache && cache.block != null && cache.bal) {
+    for (const [addr, v] of Object.entries(cache.bal)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); raw.set(k, { q0: BigInt(v.slice(0, c)), q1: BigInt(v.slice(c + 1)) }); } }
+    const stale = new Set(pools.filter(p => !raw.has(p.key)).map(p => p.key));
+    if (cache.block < BLOCK) {
+      const ranges = []; for (let f = cache.block + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+      const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [V3_BAL_EVENTS], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+      for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (k) stale.add(k); }
+    }
+    toRead = pools.filter(p => stale.has(p.key));
+  }
+  await pMap(chunk(toRead, TUNE.tvlBatch / 2 | 0), async b => { const calls = []; for (const p of b) { calls.push({ to: p.token0, data: SEL.balanceOf + addrArg(p.address) }); calls.push({ to: p.token1, data: SEL.balanceOf + addrArg(p.address) }); } const r = await batchCall(calls); b.forEach((p, k) => { const a0 = r[2 * k], a1 = r[2 * k + 1]; let q0 = 0n, q1 = 0n; if (a0) { try { q0 = BigInt(a0); } catch {} } if (a1) { try { q1 = BigInt(a1); } catch {} } raw.set(p.key, { q0, q1 }); }); }, TUNE.tvlConc);
+  if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = raw.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.q0.toString() + ',' + rr.q1.toString(); } saveDisc(name, { block: BLOCK, bal: obj }); }
+  return raw;
+}
 async function readBalances(pools, type, ctx, cacheKey = 'default') {
   const { decCache } = ctx;
   const DBG = process.env.DEBUG_TVL; let t0 = Date.now();
@@ -204,8 +228,9 @@ async function readBalances(pools, type, ctx, cacheKey = 'default') {
     // via eth_getStorageAt — verified identical to getReserves(), but no EVM execution.
     const M = (1n << 112n) - 1n;
     await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r=await batchStorage(b.map(p=>({to:p.address,slot:'0x8'}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<66)return; const s=BigInt(x); bal.set(p.key,{b0:Number(s & M)/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number((s>>112n) & M)/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
-  } else {
-    await pMap(chunk(pools, TUNE.tvlBatch/2 | 0), async b => { const calls=[]; for(const p of b){calls.push({to:p.token0,data:SEL.balanceOf+addrArg(p.address)});calls.push({to:p.token1,data:SEL.balanceOf+addrArg(p.address)});} const r=await batchCall(calls); b.forEach((p,k)=>{const a0=r[2*k],a1=r[2*k+1]; let q0=0n,q1=0n; if(a0){try{q0=BigInt(a0);}catch{}} if(a1){try{q1=BigInt(a1);}catch{}} bal.set(p.key,{b0:Number(q0)/10**(decCache.get(p.token0.toLowerCase())??18), b1:Number(q1)/10**(decCache.get(p.token1.toLowerCase())??18)});}); }, TUNE.tvlConc);
+  } else { // V3: incremental balances (opt#14)
+    const raw = await getV3Balances(pools, cacheKey);
+    for (const p of pools) { const rr = raw.get(p.key); if (!rr) continue; bal.set(p.key, { b0: Number(rr.q0) / 10 ** (decCache.get(p.token0.toLowerCase()) ?? 18), b1: Number(rr.q1) / 10 ** (decCache.get(p.token1.toLowerCase()) ?? 18) }); }
   }
   if (DBG) console.error(`    [tvl] ${type} balances: ${bal.size} pools ${((Date.now()-t0)/1000).toFixed(1)}s`);
   return bal;

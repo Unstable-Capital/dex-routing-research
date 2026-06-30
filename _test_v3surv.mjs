@@ -1,0 +1,13 @@
+import 'dotenv/config';
+process.on('unhandledRejection', () => {});
+process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
+import fs from 'fs';
+import { buildContext, computeTvl } from './shared/residentPipeline.mjs';
+const KEY = 'UniswapV3';
+const ctx = await buildContext();
+const pools = JSON.parse(fs.readFileSync(`/tmp/bench/pools_${KEY}.json`));
+const r = await computeTvl(pools, 'v3', ctx, KEY);
+const survs = r.survivors.map(p => p.address.toLowerCase()).sort();
+if (process.env.OUT) fs.writeFileSync(process.env.OUT, JSON.stringify(survs));
+console.log(`block=${process.env.BENCH_BLOCK || 'def'} comp=${r.computable} surv=${r.survivors.length}`);
+process.exit(0);
