@@ -14,3 +14,4 @@ getReserves). warm is cheap.
 | 2 | tvl (decimals) | anchor-side ×2 valuation (V2 balanced=exact) → skip non-anchor decimals (505k→6k, 83x) | **UniV2 tvl 110→9.3s (~15x)**; surv 4435 (was 4542, robust anchor-side valuation); comp 99.97% same | — | -~100s | — | (this) |
 | 3 | discover (V2) | getStorageAt for allPairs[] (keccak(slot3)+i) + token0/token1 (slots 6/7) vs eth_call | **UniV2 discover 155→12.2s (~12.7x)**; counts exact (514528, forks 4721/1045/30/467 ✓) | -~143s | — | — | (this) |
 | 4 | discover (V3) | sweep getLogs chunk/conc | NO IMPROVEMENT — same cfg varies 74-114s (>30% noise) > any gain; reth bloom-scan-bound; kept 500k/32. Fix = reth log index (infra) | (no change) | — | — | revert |
+| 5 | warm | conc 16→48 | NO IMPROVEMENT (10.1 vs 10.3s) — warm is dex-lib per-pool bound, not concurrency-bound. Revert | — | — | (no change) | revert |
