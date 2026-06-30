@@ -54,6 +54,7 @@ export const ADAPTERS = [
 ];
 
 const POOL_CREATED = '0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118';
+const SYNC_TOPIC = '0x1c411e9a96e071241c2f21f7726b17ae89e3cab4c78be50e062b03a9fffbbad1'; // Sync(uint112,uint112)
 const SEL = { allPairsLength:'0x574f2ba3', allPairs:'0x1e3dd18b', token0:'0x0dfe1681', token1:'0xd21220a7', getReserves:'0x0902f1ac', decimals:'0x313ce567', balanceOf:'0x70a08231' };
 const u256 = n => BigInt(n).toString(16).padStart(64, '0');
 const addrArg = a => a.slice(2).toLowerCase().padStart(64, '0');
@@ -95,7 +96,26 @@ export async function buildContext() {
 // allPairs[] is a dynamic array at factory slot 3 → element i at keccak256(pad32(3))+i.
 // token0/token1 are pair storage slots 6/7. All read via getStorageAt (1.6x vs eth_call,
 // no EVM exec). Layout is identical across V2 forks (verbatim code clones). (opt#3)
-const ALLPAIRS_BASE = BigInt(ethers.keccak256('0x' + (3).toString(16).padStart(64, '0')));
+const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
+// V2 storage layout VARIES by fork: UniV2 has allPairs[] at slot 3 + Pair token0/1/
+// reserves at slots 6/7/8, but SushiSwap adds a factory `migrator` field (allPairs→slot
+// 4) and other forks may differ. Probe each factory ONCE against ground-truth eth_call
+// and fall back to eth_call where getStorageAt doesn't match — correct on every fork,
+// fast (getStorageAt) wherever the standard layout holds. (fixes opt#3 fork bug)
+const _v2layout = new Map();
+async function v2Layout(factory) {
+  if (_v2layout.has(factory)) return _v2layout.get(factory);
+  const L = { base: null, pairSlots: false, resSlot: false };
+  const first = addrOf((await batchCall([{ to: factory, data: SEL.allPairs + u256(0) }]))[0]);
+  if (first && first !== ZERO_ADDR) {
+    for (const s of [3, 4, 5, 2, 6, 7]) { const base = BigInt(ethers.keccak256('0x' + s.toString(16).padStart(64, '0'))); const got = addrOf((await batchStorage([{ to: factory, slot: '0x' + base.toString(16) }]))[0]); if (got && got.toLowerCase() === first.toLowerCase()) { L.base = base; break; } }
+    const cr = await batchCall([{ to: first, data: SEL.token0 }, { to: first, data: SEL.token1 }, { to: first, data: SEL.getReserves }]);
+    const sr = await batchStorage([{ to: first, slot: '0x6' }, { to: first, slot: '0x7' }, { to: first, slot: '0x8' }]);
+    L.pairSlots = !!(addrOf(sr[0]) && addrOf(cr[0]) && addrOf(sr[0]).toLowerCase() === addrOf(cr[0]).toLowerCase() && addrOf(sr[1]) && addrOf(cr[1]) && addrOf(sr[1]).toLowerCase() === addrOf(cr[1]).toLowerCase());
+    if (cr[2] && sr[2] && cr[2].length >= 130) { const M = (1n << 112n) - 1n, sv = BigInt(sr[2]); L.resSlot = (sv & M) === BigInt('0x' + cr[2].slice(2, 66)) && ((sv >> 112n) & M) === BigInt('0x' + cr[2].slice(66, 130)); }
+  }
+  _v2layout.set(factory, L); return L;
+}
 async function discoverV2(a) {
   const N = Number(BigInt((await batchCall([{ to:a.factory, data:SEL.allPairsLength }]))[0]));
   // opt#9: allPairs[] is append-only → reuse cached pools, scan only indices [len, N)
@@ -103,10 +123,21 @@ async function discoverV2(a) {
   let pools = (cache && cache.len != null && cache.len <= N && Array.isArray(cache.pools)) ? cache.pools : [];
   const from = pools.length ? cache.len : 0;
   if (from < N) {
+    const L = await v2Layout(a.factory);
     const idx = Array.from({ length: N - from }, (_, i) => from + i);
-    const addrParts = await pMap(chunk(idx, TUNE.discoverBatch), async b => (await batchStorage(b.map(j=>({to:a.factory, slot:'0x'+(ALLPAIRS_BASE+BigInt(j)).toString(16)})))).map(addrOf), TUNE.discoverConc);
-    const addrs = addrParts.flat().filter(Boolean);
-    const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const items=[]; for(const p of b){items.push({to:p,slot:'0x6'});items.push({to:p,slot:'0x7'});} const r=await batchStorage(items); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
+    // pair addresses: getStorageAt at the detected base, else eth_call allPairs(i)
+    const addrParts = await pMap(chunk(idx, TUNE.discoverBatch), async b =>
+      L.base != null
+        ? (await batchStorage(b.map(j=>({to:a.factory, slot:'0x'+(L.base+BigInt(j)).toString(16)})))).map(addrOf)
+        : (await batchCall(b.map(j=>({to:a.factory, data:SEL.allPairs+u256(j)})))).map(addrOf), TUNE.discoverConc);
+    const addrs = addrParts.flat().filter(x => x && x !== ZERO_ADDR);
+    // token0/token1: getStorageAt slots 6/7 if verified, else eth_call token0()/token1()
+    const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => {
+      let r;
+      if (L.pairSlots) { const items=[]; for(const p of b){items.push({to:p,slot:'0x6'});items.push({to:p,slot:'0x7'});} r = await batchStorage(items); }
+      else { const calls=[]; for(const p of b){calls.push({to:p,data:SEL.token0});calls.push({to:p,data:SEL.token1});} r = await batchCall(calls); }
+      const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1&&t0!==ZERO_ADDR&&t1!==ZERO_ADDR)out.push({token0:t0,token1:t1,address:p,key:p});}); return out;
+    }, TUNE.discoverConc);
     pools = pools.concat(poolParts.flat());
   }
   saveDisc(a.key, { block: BLOCK, len: N, pools });
@@ -174,8 +205,8 @@ async function readBalances(pools, type, ctx) {
   if (DBG) console.error(`    [tvl] ${type} balances: ${bal.size} pools ${((Date.now()-t0)/1000).toFixed(1)}s`);
   return bal;
 }
-export async function computeTvl(pools, type, ctx) {
-  if (type === 'v2') return computeTvlV2Fast(pools, ctx);
+export async function computeTvl(pools, type, ctx, key = 'default') {
+  if (type === 'v2') return computeTvlV2Fast(pools, ctx, key);
   const DBG = process.env.DEBUG_TVL;
   const bal = await readBalances(pools, type, ctx);
   let t0 = Date.now();
@@ -186,19 +217,52 @@ export async function computeTvl(pools, type, ctx) {
   return { computable, survivors, pricedTokens: [...prices.values()].filter(x=>x!=null).length };
 }
 
+// opt#10: V2 reserves incrementally. Sync(reserve0,reserve1) fires on every reserve
+// change and carries the NEW reserves, so a warm refresh updates only pools that traded
+// since the last run — straight from the event payload, no reads — instead of re-reading
+// all 514k via getStorageAt. Cold (no cache) reads everything. Correctness: the last
+// Sync ≤ BLOCK for a pool is exactly its reserve at BLOCK (no Sync after = no change).
+const M112 = (1n << 112n) - 1n;
+async function getV2Reserves(pools, ctx, cacheKey) {
+  const name = 'v2res_' + cacheKey;
+  const cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
+  const res = new Map();
+  const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
+  let needFull = pools;
+  if (cache && cache.block != null && cache.res) {
+    for (const [addr, v] of Object.entries(cache.res)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); res.set(k, { r0: BigInt(v.slice(0, c)), r1: BigInt(v.slice(c + 1)) }); } }
+    needFull = pools.filter(p => !res.has(p.key)); // pools new since the cache → full read
+    if (cache.block < BLOCK) { // apply Sync events for the new block range
+      const ranges = []; for (let f = cache.block + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+      const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [SYNC_TOPIC], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+      for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (!k) continue; const d = l.data; res.set(k, { r0: BigInt('0x' + d.slice(2, 66)) & M112, r1: BigInt('0x' + d.slice(66, 130)) & M112 }); }
+    }
+  }
+  if (needFull.length) {
+    const factory = (ADAPTERS.find(x => x.key === cacheKey) || {}).factory;
+    const L = factory ? await v2Layout(factory) : { resSlot: true };
+    if (L.resSlot) // reserves at storage slot 8 (verified) → getStorageAt, no EVM
+      await pMap(chunk(needFull, TUNE.tvlBatch), async b => { const r = await batchStorage(b.map(p => ({ to: p.address, slot: '0x8' }))); b.forEach((p, k) => { const x = r[k]; if (!x || x.length < 66) return; const s = BigInt(x); res.set(p.key, { r0: s & M112, r1: (s >> 112n) & M112 }); }); }, TUNE.tvlConc);
+    else // non-standard layout → universal getReserves() eth_call
+      await pMap(chunk(needFull, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(p => ({ to: p.address, data: SEL.getReserves }))); b.forEach((p, k) => { const x = r[k]; if (!x || x.length < 130) return; res.set(p.key, { r0: BigInt('0x' + x.slice(2, 66)) & M112, r1: BigInt('0x' + x.slice(66, 130)) & M112 }); }); }, TUNE.tvlConc);
+  }
+  if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = res.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.r0.toString() + ',' + rr.r1.toString(); } saveDisc(name, { block: BLOCK, res: obj }); }
+  return res;
+}
+
 // V2 fast TVL: constant-product pools are balanced (value0 == value1), so value via
 // the ANCHOR side ×2 (exact) — needs only anchor decimals (known). Token decimals are
 // read ONLY for the ~1.4% token-token pools, not all 505k tokens. (opt#2)
-async function computeTvlV2Fast(pools, ctx) {
+async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
   const DBG = process.env.DEBUG_TVL; const { decCache, ethUsd } = ctx;
   const ANCH = new Map(); for (const [addr, price] of ctx.anchors.prices) ANCH.set(addr.toLowerCase(), { price, dec: decCache.get(addr.toLowerCase()) ?? 18 });
-  const TH = THRESHOLD_USD, M = (1n << 112n) - 1n;
+  const TH = THRESHOLD_USD;
   // token-token tokens (topology — no reads)
   const ttTokens = new Set();
   for (const p of pools) { const a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); if (!ANCH.has(a) && !ANCH.has(b)) { ttTokens.add(a); ttTokens.add(b); } }
-  // reserves RAW (getStorageAt slot 8)
-  let t0 = Date.now(); const res = new Map();
-  await pMap(chunk(pools, TUNE.tvlBatch), async b => { const r = await batchStorage(b.map(p=>({to:p.address,slot:'0x8'}))); b.forEach((p,k)=>{const x=r[k]; if(!x||x.length<66)return; const s=BigInt(x); res.set(p.key,{r0:s&M,r1:(s>>112n)&M});}); }, TUNE.tvlConc);
+  // reserves RAW — incremental via Sync events on warm start (opt#10)
+  let t0 = Date.now();
+  const res = await getV2Reserves(pools, ctx, cacheKey);
   if (DBG) console.error(`    [tvl] reserves ${res.size} ${((Date.now()-t0)/1000).toFixed(1)}s`); t0 = Date.now();
   // decimals ONLY for token-token tokens
   const ttArr = [...ttTokens].filter(t => !decCache.has(t));

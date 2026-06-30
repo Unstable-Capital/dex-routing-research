@@ -39,7 +39,7 @@ async function doTvl() {
   for (const a of ADAPTERS) {
     let pools = JSON.parse(fs.readFileSync(`${DIR}/pools_${a.key}.json`));
     if (SAMPLE) pools = pools.slice(0, SAMPLE);
-    const t0 = t(); const r = await computeTvl(pools, a.type, ctx); const s = (t() - t0) / 1000; total += s;
+    const t0 = t(); const r = await computeTvl(pools, a.type, ctx, a.key); const s = (t() - t0) / 1000; total += s;
     fs.writeFileSync(`${DIR}/surv_${a.key}.json`, JSON.stringify(r.survivors));
     sig[a.key] = { ...(sig[a.key]||{}), comp: r.computable, surv: r.survivors.length };
     times[a.key] = { ...(times[a.key]||{}), tvl: +s.toFixed(1) };

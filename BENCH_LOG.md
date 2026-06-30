@@ -28,3 +28,5 @@ getReserves). warm is cheap.
 - Resident universe = built ONCE (cold ~158s discover), then MAINTAINED incrementally.
 - Warm/steady-state discover: ~0.2s total (V3 99.8->0.1, V2 12->0.1). Counts identical.
 - Production (advancing block): scans only blocks since last run (~seconds for minute-scale refresh).
+| fix | discover/tvl (V2 forks) | per-factory storage-layout auto-detection (allPairs slot + pair token/reserve slots) vs eth_call ground truth | BUG: opt#3 hardcoded slot 3 -> SushiSwap (slot 4) & all non-UniV2 forks gave ALL-ZERO pools, comp 0. Fixed: SushiSwap 0->155 survivors. UniV2 unaffected (4435) | correctness | | | (this) |
+| 10 | tvl (reserves) | incremental V2 reserves via Sync events (carry new reserves) — warm refresh updates only traded pools, no re-read of 514k | UniV2 tvl cold 30.1->warm 1.7s (~18x); survivors identical (4435/155). Sync==storage verified 0/3797 mismatch | -28s warm | | | (this) |
