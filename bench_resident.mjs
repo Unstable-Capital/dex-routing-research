@@ -46,7 +46,9 @@ async function doTvl() {
 async function doWarm() {
   const { createPricingSystem } = await import('./shared/pricingHelperWrapper.js');
   const pricing = await createPricingSystem({ mainnet: process.env.RPC_URL_MAINNET });
-  await pricing.initAll({ chain: 'mainnet' });
+  // init ONLY the adapters we warm — skips flaky network RFQ adapters (Bebop/Hashflow/
+  // Native/Swaap) whose pollers hang initAll, and is much faster.
+  await pricing.initAll({ chain: 'mainnet', dexKeys: ADAPTERS.map(a => a.key) });
   const r0 = rss(); let total = 0, totWarm = 0;
   for (const a of ADAPTERS) {
     const survivors = JSON.parse(fs.readFileSync(`${DIR}/surv_${a.key}.json`));

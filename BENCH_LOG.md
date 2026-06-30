@@ -1,0 +1,12 @@
+# Lazy-adapter pipeline optimization log
+
+Benchmark: `bench_resident.mjs <stage>` over 10 lazy AMM adapters @ block 25428624,
+TVL ≥ $10k. reth follows chain head (~58% CPU) → ~2× run variance, so each stage is
+benchmarked 2× and the **min** is used; only clear (>15%) wins are kept.
+
+Stage time is dominated by: discover (UniV2 allPairs + V3 getLogs), tvl (UniV2
+getReserves). warm is cheap.
+
+| iter | target stage | idea | result | discover | tvl | warm | commit |
+|---|---|---|---|---|---|---|---|
+| 0 | — | **baseline** | — | 373.3s | 216.6s | 10.3s | 19fd6c2 |
