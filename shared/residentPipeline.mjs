@@ -345,11 +345,33 @@ export async function warmSurvivors(survivors, key, pricing, ctx) {
     }
     return { ok, fail };
   }
-  await pMap(survivors, async p => { // V3 + unknown-fee forks → dex-lib
+  // opt#16: incremental warm. A survivor stays warm (its dex-lib state resident) unless its
+  // pool state changes; quote a survivor only if it's NEW or emitted a state event since the
+  // last warm — reuse the cached ok/fail otherwise. Same block → re-warm nothing. Models a
+  // long-lived resident dex-lib that self-maintains via log subscriptions.
+  const name = 'warm_' + key;
+  let cache = process.env.WARM_NO_CACHE ? null : loadDisc(name);
+  if (cache && cache.block != null && (BLOCK - cache.block) > V3_BAL_MAXAGE) cache = null; // periodic full re-warm
+  const okMap = new Map();
+  let toWarm = survivors;
+  if (cache && cache.block != null && cache.ok) {
+    for (const [a, o] of Object.entries(cache.ok)) okMap.set(a, o);
+    const redo = new Set(survivors.filter(p => !okMap.has(p.address.toLowerCase())).map(p => p.address.toLowerCase())); // new survivors
+    if (cache.block < BLOCK) {
+      const ranges = []; for (let f = cache.block + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+      const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [V3_BAL_EVENTS], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+      const here = new Set(survivors.map(p => p.address.toLowerCase()));
+      for (const logs of chunks) for (const l of logs) { const a = l.address.toLowerCase(); if (here.has(a)) redo.add(a); }
+    }
+    toWarm = survivors.filter(p => redo.has(p.address.toLowerCase()));
+  }
+  await pMap(toWarm, async p => { // V3 + unknown-fee forks → dex-lib
     try {
       const q = await pricing.quoteSpecificPool({ chain:'mainnet', srcToken:{address:p.token0,decimals:decOf(p.token0)}, destToken:{address:p.token1,decimals:decOf(p.token1)}, amounts:[0n, 10n**BigInt(decOf(p.token0))], blockNumber: BLOCK, poolAddress: p.address, dexKeys:[key] });
-      if (q.some(x => Array.isArray(x.prices) && x.prices.length === 2 && BigInt(x.prices[1]||0) > 0n)) ok++; else fail++;
-    } catch { fail++; }
+      okMap.set(p.address.toLowerCase(), q.some(x => Array.isArray(x.prices) && x.prices.length === 2 && BigInt(x.prices[1]||0) > 0n));
+    } catch { okMap.set(p.address.toLowerCase(), false); }
   }, 16);
+  for (const p of survivors) { if (okMap.get(p.address.toLowerCase())) ok++; else fail++; }
+  if (!process.env.WARM_NO_SAVE) { const obj = {}; for (const p of survivors) obj[p.address.toLowerCase()] = okMap.get(p.address.toLowerCase()) || false; saveDisc(name, { block: BLOCK, ok: obj }); }
   return { ok, fail };
 }
