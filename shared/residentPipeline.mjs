@@ -64,11 +64,15 @@ export async function buildContext() {
 }
 
 // ---- DISCOVER ----
+// allPairs[] is a dynamic array at factory slot 3 → element i at keccak256(pad32(3))+i.
+// token0/token1 are pair storage slots 6/7. All read via getStorageAt (1.6x vs eth_call,
+// no EVM exec). Layout is identical across V2 forks (verbatim code clones). (opt#3)
+const ALLPAIRS_BASE = BigInt(ethers.keccak256('0x' + (3).toString(16).padStart(64, '0')));
 async function discoverV2(a) {
   const N = Number(BigInt((await batchCall([{ to:a.factory, data:SEL.allPairsLength }]))[0]));
-  const addrParts = await pMap(chunk(Array.from({length:N},(_,i)=>i), TUNE.discoverBatch), async b => (await batchCall(b.map(j=>({to:a.factory,data:SEL.allPairs+u256(j)})))).map(addrOf), TUNE.discoverConc);
+  const addrParts = await pMap(chunk(Array.from({length:N},(_,i)=>i), TUNE.discoverBatch), async b => (await batchStorage(b.map(j=>({to:a.factory, slot:'0x'+(ALLPAIRS_BASE+BigInt(j)).toString(16)})))).map(addrOf), TUNE.discoverConc);
   const addrs = addrParts.flat().filter(Boolean);
-  const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const calls=[]; for(const p of b){calls.push({to:p,data:SEL.token0});calls.push({to:p,data:SEL.token1});} const r=await batchCall(calls); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
+  const poolParts = await pMap(chunk(addrs, TUNE.discoverBatch/2 | 0), async b => { const items=[]; for(const p of b){items.push({to:p,slot:'0x6'});items.push({to:p,slot:'0x7'});} const r=await batchStorage(items); const out=[]; b.forEach((p,k)=>{const t0=addrOf(r[2*k]),t1=addrOf(r[2*k+1]); if(t0&&t1)out.push({token0:t0,token1:t1,address:p,key:p});}); return out; }, TUNE.discoverConc);
   return poolParts.flat();
 }
 async function discoverV3(a) {

@@ -12,3 +12,4 @@ getReserves). warm is cheap.
 | 0 | — | **baseline** | — | 373.3s | 216.6s | 10.3s | 19fd6c2 |
 | 1 | tvl (reserves) | getStorageAt(slot8) vs getReserves | **1.6x** read (30.3k→51.7k/s, min-of-6); surv 4542✓ | — | -~25s | — | (this) |
 | 2 | tvl (decimals) | anchor-side ×2 valuation (V2 balanced=exact) → skip non-anchor decimals (505k→6k, 83x) | **UniV2 tvl 110→9.3s (~15x)**; surv 4435 (was 4542, robust anchor-side valuation); comp 99.97% same | — | -~100s | — | (this) |
+| 3 | discover (V2) | getStorageAt for allPairs[] (keccak(slot3)+i) + token0/token1 (slots 6/7) vs eth_call | **UniV2 discover 155→12.2s (~12.7x)**; counts exact (514528, forks 4721/1045/30/467 ✓) | -~143s | — | — | (this) |
