@@ -58,6 +58,35 @@ LEVERS each stage has and WHEN to pick which.
   survivor-scoped **balances-only poll** (~142 vs 1381 pools; ours ~1.6s vs dex-lib ~4.4s).
   - **Lever:** scope poll to survivors + read only balances (A/fees near-static, refresh rarely).
 
+### 4a. Steady-state — three mechanics + the scaling rule (measured, resident-universe session)
+Three ways to bring state current over a delta; pick per class/delta:
+- **`processLog` replay** (event classes): apply every event. Cost ∝ **event/trade count**.
+- **`generateState` re-fetch** (any class): one multicall per changed pool. Cost ∝ **active-pool count**.
+- **our filter re-read** (lazy only, maintains TVL membership, NOT quote state): V2 `Sync`-payload /
+  V3 `getLogs`→`balanceOf`. Cost ∝ **active-pool count** (needs only end-state balances).
+
+**Rule (from arch-1 vs arch-2 head-to-head):** replay wins for small deltas (live / per-block); re-fetch
+wins for large catch-up or high-volume pools (a hot pool with 5000 swaps → 1 `generateState` beats 5000
+`processLog`s). **Lever per `advanceTo` jump:** replay if few events, re-`generateState` if many. *(This
+re-fetch-on-big-delta path is a documented lever, not yet wired as a mode in `ReplayBlockManager` —
+small addition: dispatch `generateState(B)` instead of `update()` when a subscriber's log count > threshold.)*
+
+**Two states, two maintainers — don't double-maintain:** the QUOTE state (tick-exact, dex-lib
+`processLog`) is authoritative for the router. The FILTER state (our re-read) is only for membership/TVL
+→ run it on the coarse re-filter cadence (1000 blk), the quote-state per interval.
+
+### 4b. Two hard requirements for the replay driver (or `update()` silently no-ops)
+- **Anchor state at B0, not head.** dex-lib pins a subscriber's state to the block it was
+  `generateState`/`initializePricing`'d at AND what `blockManager.getActiveChainHead()/getLatestBlockNumber()`
+  report as "now." `ReplayBlockManager` reports the *replay* block; you must init at **B0** (not live head),
+  else historical logs at B0+1 look stale and `update()` applies nothing (the "state-advanced 0" bug).
+  This is why `DummyBlockManager` can't do historical replay.
+- **`topics` filter is mandatory, not just an optimization.** Feeding a subscriber an event it doesn't
+  handle (V2 pairs emit LP-token `Transfer`; eager adapters have their own sigs) triggers a full
+  **state regeneration** (multicall) *per event* — at scale this is a multi-minute stall. Restrict
+  `getLogs topics` to the exact set each adapter's EventPool handles (`AMM_TOPICS` for V2/V3; supply
+  per-adapter sets for eager; `null` only for singletons that emit solely handled events).
+
 ## Integration decisions (which lever, when)
 
 1. **Single state backend = dex-lib EventPool** (other agent's `residentUniverse`). For a unified
@@ -82,3 +111,47 @@ LEVERS each stage has and WHEN to pick which.
 - `ReplayBlockManager` additions (`topics`, `advanceSeries`) — used by both event steady-state and
   historical series.
 - Benchmark harnesses + `EAGER_BENCH.md` / `CURVE_BENCH.md` numbers for cost budgeting.
+
+## Measured full-scale cost — LAZY V2/V3 only (resident-universe session, block 25428624)
+Universe: 6360 survivors / 5989 pairs.
+- **Cold warm (all pairs → dex-lib `generateState`): 55.5s, 7564 subscribers, ~950 MB** (→ ~1.5 GB after a re-filter). Memory trivial vs 96 GB.
+- **Per-10-block interval @7564 subs: refresh 0.09s** (`processLog`, ~360 logs) **+ quote 0.003s** (direct pair).
+- **Re-filter (discover + TVL, incremental over 1000 blk): 4.2s**, finds ~5 new pairs (membership drifts slowly) → warm-new negligible.
+- **Granularity:** refresh is ~flat per-block (`processLog` total is fixed; 1-block `getLogs` is cheap). Per-1-block ≈ **1.5×** per-10-block. The granularity cost is entirely in the per-block QUOTE: direct 0.002s (negligible) vs full **BF-PFW ~0.04s** (→ ~10× at per-block).
+- **Sizing** (per-10-block, direct quote): 1 day ~1.6 min · 1 month ~48 min · 1 year ~10 h. With full BF per block: 1 year ~30 h.
+- These are lazy V2/V3 ONLY. Total-universe warm/interval scale with the summed subscriber & event volume across Curve + eager (other sessions) — both cold-warm and per-interval refresh are ∝ subscriber/event count.
+
+## Unified harness — per-adapter config schema (fill one per adapter; harness runs the common pipeline)
+```
+{
+  key,                    // dex-lib DexKey
+  class,                  // 'lazyV2' | 'lazyV3' | 'lazyCurve' | 'eager'
+  discover: 'ours'|'dexlib',        // ours = residentPipeline/bench_curve; dexlib = subgraph/API/config
+  filter:   'tvl'|'none',           // 'none' for eager (source already curated)
+  warmMode: 'dexlib'|'localV2'|'curveGetDy',   // dexlib = generateState (unified router path)
+  steady:   'replay'|'refetch'|'poll'|'ourReRead',
+  topics:   AMM_TOPICS | [..adapter sigs..] | null,   // REQUIRED correct set for 'replay'
+}
+```
+Global levers (harness-wide): `mode` = live | historical; `seriesFetch` = advanceTo | advanceSeries;
+`interval` (blocks/quote); `refilterEvery` (default 1000); `bm` tunables = addrChunk/logChunk/conc.
+
+### `ReplayBlockManager` config interface (the shared driver)
+```
+new ReplayBlockManager(rpcUrl, startBlock, {
+  topics = AMM_TOPICS,   // topic0 filter — set per adapter class; null disables (singletons only)
+  addrChunk = 800,       // addresses per getLogs (lower if reth is slow on wide multi-address filters)
+  logChunk  = 5000,      // block window per getLogs
+  conc      = 16,
+})
+// drive: await bm.advanceTo(B)                      // per-interval (live or step)
+//        await bm.advanceSeries(Bend, onBlock)      // buffered: 1 prefetch, replay block-by-block
+// install BEFORE init: helper.blockManager = bm ; then generateState/initializePricing @ startBlock
+```
+
+### Open questions to A/B when integrating all adapters
+1. **replay vs refetch crossover** per adapter (event count vs active-pool count) — wire the `refetch` steady mode and measure the threshold.
+2. **advanceSeries vs advanceTo** at full multi-class subscriber count (does buffered prefetch still win once the graph is ~20k+ subs?).
+3. **topics correctness** per eager adapter (wrong set → regeneration stall) — needs a per-adapter event-signature registry.
+4. **quote granularity** vs BF cost — is per-block BF affordable, or scope the subgraph / emit BF coarser?
+5. **membership time-travel for eager historical** (subgraph block-pinning gap — see EAGER_BENCH.md).
