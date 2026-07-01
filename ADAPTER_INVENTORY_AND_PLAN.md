@@ -93,10 +93,23 @@ auth/market-makers in this env). Out of scope for the pool pipeline.
 
 ## Curve factory benchmark — DONE (`bench_curve.mjs`, block 25428624)
 
-| adapter | registries | pools | discover | read+TVL | computable | survivors >$10k |
-|---|---|---|---|---|---|---|
-| CurveV1Factory | 0xB9fC…, 0x4f88… | 410 | 0.1s | 0.6s | 309 | 45 |
-| CurveV1StableNg | 0x6A8c… | 971 | 0.0s | 0.6s | 596 | 97 |
+| adapter | pools | discover | read+TVL | survivors >$10k | warm (get_dy) | steady: ours (event-delta) | steady: poll-all |
+|---|---|---|---|---|---|---|---|
+| CurveV1Factory | 410 | 0.0s | 0.6s | 45 | 0.1s (39 ok/6 fail) | 0.10s (10/45 active) | **0.01s** |
+| CurveV1StableNg | 971 | 0.0s | 0.6s | 97 | 0.2s (97 ok) | 0.06s (27/97 active) | **0.04s** |
+
+Warm: on-chain StableSwap `get_dy(0,1,1·coin0)` — one call/survivor. ~142 survivors warm in
+**~0.3s total** (vs V3's ~7s via dex-lib) — Curve is the cheapest family to warm. (6 Factory
+fails = paused/legacy pools that revert `get_dy`.)
+
+**Key steady-state finding — poll-all beats event-delta for small sets.** For Curve's ~142
+survivors, re-reading *all* balances (poll, 0.01–0.04s) is cheaper than a `getLogs`+re-read-active
+(0.06–0.10s): the getLogs round-trip overhead exceeds the savings from touching fewer pools. Our
+event-delta approach won big for V2 (514k pools, where full re-read costs seconds) but is overkill
+here. **Crossover:** event-delta wins only when full-re-read cost > getLogs overhead — i.e. large
+pool sets. So dex-lib's choice to **poll** Curve (small sets) is correct; V2/V3 (huge sets) rightly
+go event-driven. (Note: the Curve *factory* adapters use `StatePollingManager` — not `processLog`;
+only the eager CurveV1 pools use event/`processLog`.)
 
 Mechanics vs V2/V3:
 - **discover:** `pool_count()` + `pool_list(i)` on each registry (like V2's allPairs). Near-instant.

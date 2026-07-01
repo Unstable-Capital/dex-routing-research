@@ -26,6 +26,7 @@ const iface = new ethers.Interface([
   'function coins(uint256) view returns (address)',
   'function balances(uint256) view returns (uint256)',
   'function decimals() view returns (uint8)',
+  'function get_dy(int128 i, int128 j, uint256 dx) view returns (uint256)',
 ]);
 let id = 1;
 async function batch(calls) {
@@ -90,6 +91,13 @@ function tvlUsd(cs, bs) {
   return { usd: v * ethUsd, priced, n: cs.length };
 }
 
+// getLogs by pool address over a window → set of pools with ANY activity (Curve balance-
+// changing events all come from the pool). Used for our-infra steady-state delta.
+async function activePools(addrs, fromB, toB) {
+  const logs = await provider.send('eth_getLogs', [{ address: addrs, fromBlock: '0x' + fromB.toString(16), toBlock: '0x' + toB.toString(16) }]);
+  return new Set(logs.map(l => l.address.toLowerCase()));
+}
+
 console.log(`Curve factory benchmark @ block ${BLOCK}, ethUsd=$${ethUsd.toFixed(0)}, threshold $${THRESHOLD_USD}\n`);
 for (const [key, regs] of Object.entries(REGISTRIES)) {
   let t0 = t(); const pools = [];
@@ -99,8 +107,30 @@ for (const [key, regs] of Object.entries(REGISTRIES)) {
   t0 = t();
   const { coins, bals } = await readPools(uniq);
   const rsec = (t() - t0) / 1000;
-  let comp = 0, surv = 0;
-  for (const p of uniq) { const cs = coins.get(p) || []; if (!cs.length) continue; const { usd, priced } = tvlUsd(cs, bals.get(p)); if (priced > 0) comp++; if (usd >= THRESHOLD_USD) surv++; }
-  console.log(`${key.padEnd(16)} discover ${uniq.length.toString().padStart(4)} pools ${dsec.toFixed(1)}s | read+tvl ${rsec.toFixed(1)}s | computable ${comp} | survivors(>$10k) ${surv}`);
+  let comp = 0; const survivors = [];
+  for (const p of uniq) { const cs = coins.get(p) || []; if (!cs.length) continue; const { usd, priced } = tvlUsd(cs, bals.get(p)); if (priced > 0) comp++; if (usd >= THRESHOLD_USD) survivors.push(p); }
+  console.log(`${key.padEnd(16)} discover ${uniq.length.toString().padStart(4)} pools ${dsec.toFixed(1)}s | read+tvl ${rsec.toFixed(1)}s | computable ${comp} | survivors(>$10k) ${survivors.length}`);
+
+  // ---- WARM: quote each survivor via on-chain StableSwap get_dy(0,1, 1 unit of coin0) ----
+  t0 = t(); let ok = 0, fail = 0;
+  await pMap(chunk(survivors, 100), async b => {
+    const r = await batch(b.map(p => { const d0 = decCache.get((coins.get(p)[0])) ?? 18; return { to: p, data: iface.encodeFunctionData('get_dy', [0, 1, 10n ** BigInt(d0)]) }; }));
+    b.forEach((p, k) => { const q = u(r[k]); if (q != null && q > 0n) ok++; else fail++; });
+  });
+  const wsec = (t() - t0) / 1000;
+  console.log(`${' '.repeat(16)} WARM (get_dy per survivor): ok ${ok} fail ${fail}  ${wsec.toFixed(1)}s`);
+
+  // ---- STEADY-STATE: our-infra delta vs dex-lib poll-all ----
+  // our infra: which survivors had activity in the last 200 blocks → re-read only those balances
+  t0 = t();
+  const active = await activePools(survivors, BLOCK - 200, BLOCK);
+  const activeSurv = survivors.filter(p => active.has(p));
+  await pMap(chunk(activeSurv, 100), async b => { const calls = []; for (const p of b) for (let i = 0; i < (coins.get(p).length); i++) calls.push({ to: p, data: iface.encodeFunctionData('balances', [i]) }); await batch(calls); });
+  const stOurs = (t() - t0) / 1000;
+  // dex-lib poll: re-read balances for ALL survivors every cycle
+  t0 = t();
+  await pMap(chunk(survivors, 100), async b => { const calls = []; for (const p of b) for (let i = 0; i < (coins.get(p).length); i++) calls.push({ to: p, data: iface.encodeFunctionData('balances', [i]) }); await batch(calls); });
+  const stPoll = (t() - t0) / 1000;
+  console.log(`${' '.repeat(16)} STEADY 200-blk: ours(event-delta ${activeSurv.length}/${survivors.length} active) ${stOurs.toFixed(2)}s | dex-lib poll-all ${stPoll.toFixed(2)}s\n`);
 }
 process.exit(0);
