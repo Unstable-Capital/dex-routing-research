@@ -17,3 +17,9 @@ Validity (survivors/adapter, must be stable): UniV2=4470 Sushi=156 Shiba=25 Vers
 | 4 topology cache | cache per-adapter addrToKey + ttTokens across re-filters, grow incrementally (append-only) instead of rebuilding O(514k) each segment | 54.9s | 23.1s | WORKED. LOOP 24.6->23.1s. v2 phase 950->830ms/seg. survivors identical. |
 | - TVL_CONC sweep | re-filter getLogs/eth_call concurrency 32/64/96 | - | - | NO IMPROVEMENT (1667/1670/1626ms, flat). re-filter not concurrency-bound. Kept 32. |
 | - WARM_CONC sweep | cold-warm concurrency 12/24/48 | - | - | NO IMPROVEMENT (55.0/55.3/56.5s). Cold warm is reth-bound (generateState multicalls), not concurrency-bound. |
+| - TVL_BATCH sweep | eth_call batch 400/800/1600 | - | - | MARGINAL (1487/1551/1567ms) — 400 ~4% faster but within noise; kept 800. |
+
+### Loop 1 summary
+4 committed opts: LOOP 54.6->23.1s (2.36x), survivors identical every run (valid). COLD 54.9s (reth-bound, cacheable in principle via PoolState serialization — deep dex-lib coupling, deferred). Remaining big ideas (parallelize-over-range #5, cold-state-cache, non-JS #7) are major undertakings — deferred; tractable levers exhausted.
+
+## Loop 2: RANGE=10000, REFILTER=1000 (A=25428624)
