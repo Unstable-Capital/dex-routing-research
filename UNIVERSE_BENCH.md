@@ -44,3 +44,20 @@ initialize({state}) (or a persistent dexHelper.cache) so the 55s cold warm becom
 CPU/disk load. Unlocks idea#5 (N copies "from cache" at different blocks → parallel per-block
 materialize across cores, the Loop-2 processLog-CPU bottleneck). Test is RPC-free (robust to reth load).
 Implementation is dex-lib-integration territory — coordinate with the eager/curve session.
+
+### Loop-2 lever: cold-state-caching — EXPLORED, DID NOT HELP (key finding)
+Implemented snapshot/restore of dex-lib PoolState (coldCache.mjs: patch initialize() to record
+all pool states on a master run, restore them on a later run — no generateState). Correctness:
+restored quote == fresh (1587.61). BUT full-scale restore 52.0s vs warm 54.6s (negligible),
+hits=10362 / **miss=67252**. Finding: **the 55s cold warm is `getPoolPrices` ROUTING/probing
+overhead (5650 pairs × probing all fee-tiers/adapters + pricing), NOT generateState** — the 67k
+misses are cheap non-existent-pool probes. So caching generateState state doesn't move cold, and
+idea#5 ("restore copies from cache") is undermined (restore still pays routing overhead).
+Left coldCache.mjs opt-in (off by default; harmless). Real cold lever = warm via DIRECT
+generateState per survivor pool (skip getPoolPrices routing) — dex-lib-internal, deferred/coordinate.
+### Loop-2 remaining levers assessment
+- materialize (~83s): dex-lib per-event processLog, single-threaded JS = the floor. Levers: idea#5
+  (parallel copies — needs cheap warm, i.e. direct-generateState warming) or idea#7 (non-JS processLog). Both major.
+- re-filter (~22s): kept cheap by Loop-1 opts (#1-4), which carry over.
+- cold (~55s): routing-bound (direct-warm lever, dex-internal).
+Tractable in-scope safe levers exhausted; remaining are dex-lib-internal (direct-warm) or major (parallel/rust).

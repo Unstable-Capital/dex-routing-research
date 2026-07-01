@@ -17,6 +17,7 @@ import fs from 'fs';
 import { ADAPTERS, buildContext } from './residentPipeline.mjs';
 import { createPricingSystem } from './pricingHelperWrapper.js';
 import { ReplayBlockManager } from './replayBlockManager.mjs';
+import { snapshotStates, installRestore, restoreStats, installSnapshot, dumpSnapshot } from './coldCache.mjs';
 
 const RPC = process.env.RPC_URL_MAINNET;
 const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('-');
@@ -24,10 +25,12 @@ async function pMap(items, fn, conc) { const out = new Array(items.length); let 
 
 // Build the resident universe from the cached survivor set (surv_<key>.json produced by
 // the TVL filter). Warms each unique survivor token-pair into dex-lib resident EventPools.
-export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12, bmOpts = {} } = {}) {
+export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12, bmOpts = {}, coldRestore = null, coldSnapshot = null } = {}) {
   const ctx = await buildContext();
   const keys = dexKeys || ADAPTERS.map(a => a.key);
   process.env.HTTP_PROVIDER_1 = RPC;
+  if (coldRestore) installRestore(coldRestore); // patch initialize() to restore state from snapshot (no generateState) BEFORE any pool is built
+  else if (coldSnapshot) installSnapshot(); // patch initialize() to record EVERY pool's state after init
   const pricing = await createPricingSystem({ mainnet: RPC });
   // Install a real block manager BEFORE init/warm so every EventPool subscribes to it (not
   // the dummy). It then drives dex-lib's incremental state via advanceTo()/startLive().
@@ -66,6 +69,7 @@ export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, w
 
   // drive dex-lib state forward: historical range (advanceTo) or live (startLive)
   const advanceTo = b => bm.advanceTo(b);
+  if (coldSnapshot) dumpSnapshot(coldSnapshot); // dump ALL initialized pool states for later cold-restore
 
-  return { pricing, ctx, quote, tok, advanceTo, bm, pairs: pairList, warmed, warmMs, dexKeys: keys };
+  return { pricing, ctx, quote, tok, advanceTo, bm, pairs: pairList, warmed, warmMs, dexKeys: keys, restoreStats };
 }
