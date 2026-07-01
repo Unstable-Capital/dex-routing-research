@@ -82,6 +82,25 @@ Times are **getLogs + processLog together**, cumulative from B0:
   — state (and log subscription) is created on first quote. Their steady-state can't be replayed
   until pools are warmed; once warmed they behave like the others.
 
+### Quoting after warm/processLog = pure in-memory CPU, no RPC
+Measured quote latency after the pool state is resident (a local RPC round-trip is ≥~5ms; pure AMM
+math is <1ms):
+
+| | 1st quote (warm) | re-quote (resident) | huge 5000 WETH |
+|---|---|---|---|
+| UniswapV4 | 143ms (generateState RPC) | **0.75–0.85ms** | 3.94ms |
+| BalancerV2 | 1.6ms | **0.44ms** | 0.34ms (none — pool too small) |
+
+- **YES** — once a pool's state is resident, `getPricesVolume`/quote is **pure CPU** (sub-1ms, same
+  output every time → no RPC). A router can evaluate thousands of quotes across the resident graph
+  entirely in memory, no per-quote node call.
+- `processLog` is also pure CPU (mutates state from a log). The **only** RPC in steady-state is the
+  `getLogs` that fetches the logs to feed processLog.
+- Even a **huge tick-crossing swap** stays CPU (UniV4 5000 WETH = 3.94ms, no RPC spike) — dex-lib
+  walks the resident ticks; if a swap exceeds loaded liquidity it caps/returns none, it does NOT RPC.
+- One-time caveat: the **first** quote for a pool not pre-warmed triggers a `generateState` RPC
+  (UniV4 143ms). A warm pass (one quote per pool) makes all subsequent quotes pure CPU.
+
 ## Should we reimplement eager steady-state ourselves? — NO
 
 - Event steady-state = `getLogs(1 block)` + in-memory `processLog`. dex-lib already does exactly
