@@ -132,3 +132,21 @@ Implications:
   state (generateState / arch-1-style re-read) scales with active pools instead and wins.
 - Filtering (TVL) is inherently cheaper than quote-state upkeep — you can skip intermediate
   trades and read the end state. Exact quoting cannot skip trades (or must re-fetch).
+
+## Historical series prototype (shared/_series_prototype.mjs)
+Loop: warm@B0 (dex-lib resident) -> per interval advanceTo(+N) [log processing] +
+BF-PFW route WETH->USDC on the resident graph -> emit (block, rate).
+
+Result (100-pair graph = 94 tokens / 200 edges, step 10 blocks x 20 = 200 blocks):
+- throughput 4.52 intervals/s; rate series correct (1587.2 -> 1591.5 USDC/WETH per block).
+- per interval: refresh 0.18s (log processing) + quote+BF **0.04s** (fully in-memory).
+- REFRESH-BOUND: ~80% is streaming state forward; BF-PFW itself is nearly free on resident state.
+
+Sizing (this graph; scales UP with graph/event volume):
+- ~45 blocks of history/s. Refresh total = process ALL events in the range ONCE (streaming),
+  independent of interval size — per-block vs per-10-block only changes how many (cheap) BF
+  runs you do, not the refresh cost.
+- 1 day (~7200 blk) ~160s; 1 month ~1.3h; 1 year ~16h — at 100 pairs. Full survivor set
+  (~6.3k pairs) is proportionally slower (more subscribed addresses -> more logs to stream).
+- Lever if too slow: shrink the graph to the pair's relevant subgraph (our TVL filter already
+  bounds it), or accept approximate/spot pricing on quiet intervals.
