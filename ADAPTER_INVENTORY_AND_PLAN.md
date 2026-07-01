@@ -91,7 +91,30 @@ auth/market-makers in this env). Out of scope for the pool pipeline.
 
 ---
 
+## Curve factory benchmark — DONE (`bench_curve.mjs`, block 25428624)
+
+| adapter | registries | pools | discover | read+TVL | computable | survivors >$10k |
+|---|---|---|---|---|---|---|
+| CurveV1Factory | 0xB9fC…, 0x4f88… | 410 | 0.1s | 0.6s | 309 | 45 |
+| CurveV1StableNg | 0x6A8c… | 971 | 0.0s | 0.6s | 596 | 97 |
+
+Mechanics vs V2/V3:
+- **discover:** `pool_count()` + `pool_list(i)` on each registry (like V2's allPairs). Near-instant.
+- **read/TVL:** each pool is multi-coin — read `coins(i)`/`balances(i)` for i=0..7 (revert marks
+  end), `decimals()` per coin. TVL = Σ coin value; coins priced via anchors + a stable/ETH/BTC/
+  base-pool-LP map. **Caveat:** survivor counts are a *lower bound* — pools whose coins aren't in
+  the price map (101 Factory / 375 StableNg uncomputable) are skipped, so real survivors are ≥ the
+  numbers above. A production version would price remaining coins via the pools themselves/an oracle.
+- **warm:** dex-lib CurveV1Factory StableSwap pricing (poll-based state).
+
+Steady-state (same incremental shape as the lazy AMMs):
+- **discover:** `pool_count` delta → new pools only.
+- **TVL:** Curve balances change via `TokenExchange`/`AddLiquidity`/`RemoveLiquidity*` events →
+  event-flag changed pools → re-read `balances(i)` (filter-exact, exactly the V3 opt#14 pattern).
+  dex-lib itself instead **polls** every 2–5s (`StatePollingManager`); event-driving would make it
+  delta-cost like V3 rather than poll-all.
+
 ## Suggested next benchmarks
-1. **CurveV1Factory + CurveV1StableNg** — full discover/filter/warm, multi-coin TVL, poll state.
+1. ~~CurveV1Factory + CurveV1StableNg~~ — DONE (above).
 2. **Eager cold-init sweep** — time `init` per adapter (esp. UniV4, PancakeSwapV2, Ekubo, Balancer).
-3. **Curve poll steady-state** — poll-cycle cost vs interval vs staleness.
+3. **Curve steady-state** — event-drive (balances re-read on Curve events) vs dex-lib's poll; cost vs staleness.
