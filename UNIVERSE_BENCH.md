@@ -33,3 +33,14 @@ Levers: idea#5 parallelize-over-range (N worker processes over sub-ranges — CP
 cores; BUT each worker pays cold-warm ~57s which is reth-bound and contends → needs cold-state-caching
 to fully pay off) and idea#7 (non-JS processLog). Both major. Loop-1 opts (resident/backward/shared-
 getLogs/topology) carry over and keep the re-filter cheap at this scale too.
+
+### Cold-state-caching — FEASIBLE (key finding, prerequisite for idea #5)
+dex-lib has the machinery to restore PoolState WITHOUT generateState:
+- `StatefulEventSubscriber.initialize(bn, { state })` → `setState(state, bn)` directly (no RPC).
+- `Utils.Serialize` / `Utils.Parse` → BigInt-aware state (de)serialization (dex-lib's own).
+- `dexHelper.cache` hget/hset + master/slave path → reads cached state on init instead of generating.
+Plan: after warm, serialize every subscriber's getState() to disk; on restore, seed via
+initialize({state}) (or a persistent dexHelper.cache) so the 55s cold warm becomes a ~instant
+CPU/disk load. Unlocks idea#5 (N copies "from cache" at different blocks → parallel per-block
+materialize across cores, the Loop-2 processLog-CPU bottleneck). Test is RPC-free (robust to reth load).
+Implementation is dex-lib-integration territory — coordinate with the eager/curve session.
