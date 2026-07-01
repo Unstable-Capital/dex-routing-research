@@ -99,3 +99,16 @@ exposes native `quote(src,dest,amounts)` for ANY algorithm (router/arb).
   adapters with prices+gas+address in **3ms**; re-quote (resident, no fetch) **1ms**.
 - Live maintenance: dex-lib's blockManager dispatches new-block logs to each pool's
   processLog, so warmed pools self-update — swap DummyDexHelper for a live-head helper.
+
+## Arch 2 benchmark: cold ours, steady dex-lib (shared/replayBlockManager.mjs)
+dex-lib gives the consumer side (EventPool.update→processLog) but DummyBlockManager only
+stubs subscribeToLogs. ReplayBlockManager is the ~90-line driver that actually fetches
+logs for the subscribed pool addresses and dispatches update() — ONE component, two modes:
+- `advanceTo(block)` — apply an arbitrary historical block-range event set (B0→B1 delta).
+- `startLive(pollMs)` — poll head, advanceTo each new block (live streaming).
+processLog is identical for both; historical just applies a range-scoped set.
+
+Result (warm@B0 120 pairs → 385 pool subscribers, replay 300 blocks):
+- correctness: incrementally-updated quote == fresh full-warm quote (1588.64 == 1588.64) — dex-lib processLog is exact.
+- cost: 72,861 logs / 300 blocks / 385 pools = 5.55s (~18.5 ms/block amortized). Live 1-block updates are far cheaper (one block's logs + header).
+- our infra's remaining job: discover + TVL-filter (membership); dex-lib owns per-pool quote-state upkeep.

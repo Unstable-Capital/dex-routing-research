@@ -16,6 +16,7 @@ const require = createRequire(import.meta.url);
 import fs from 'fs';
 import { ADAPTERS, buildContext } from './residentPipeline.mjs';
 import { createPricingSystem } from './pricingHelperWrapper.js';
+import { ReplayBlockManager } from './replayBlockManager.mjs';
 
 const RPC = process.env.RPC_URL_MAINNET;
 const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('-');
@@ -28,6 +29,10 @@ export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, w
   const keys = dexKeys || ADAPTERS.map(a => a.key);
   process.env.HTTP_PROVIDER_1 = RPC;
   const pricing = await createPricingSystem({ mainnet: RPC });
+  // Install a real block manager BEFORE init/warm so every EventPool subscribes to it (not
+  // the dummy). It then drives dex-lib's incremental state via advanceTo()/startLive().
+  const bm = new ReplayBlockManager(RPC, block);
+  pricing.systems.mainnet.helper.blockManager = bm;
   await pricing.initAll({ chain: 'mainnet', dexKeys: keys });
 
   // unique token-pairs across survivors (a pair may back many pools: V2 + V3 fee tiers)
@@ -56,8 +61,11 @@ export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, w
 
   // NATIVE quote primitive — any algorithm calls this. Returns dex-lib PoolPrices for the
   // pair (per pool: prices, gasCost, exchange, poolAddresses) from the resident state.
-  const quote = (srcToken, destToken, amounts, atBlock = block) =>
+  const quote = (srcToken, destToken, amounts, atBlock = bm.getLatestBlockNumber()) =>
     pricing.quoteAllAdapters({ srcToken, destToken, amounts, blockNumber: atBlock, dexKeys: keys });
 
-  return { pricing, ctx, quote, tok, pairs: pairList, warmed, warmMs, dexKeys: keys };
+  // drive dex-lib state forward: historical range (advanceTo) or live (startLive)
+  const advanceTo = b => bm.advanceTo(b);
+
+  return { pricing, ctx, quote, tok, advanceTo, bm, pairs: pairList, warmed, warmMs, dexKeys: keys };
 }
