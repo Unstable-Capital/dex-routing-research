@@ -21,11 +21,14 @@ import { snapshotStates, installRestore, restoreStats, installSnapshot, dumpSnap
 
 const RPC = process.env.RPC_URL_MAINNET;
 const pairKey = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('-');
+export const pairKeyOf = pairKey;
+// stable hash-shard so initial warm and re-filter new-survivors partition consistently
+export const shardOf = (key, n) => { let h = 0; for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0; return h % n; };
 async function pMap(items, fn, conc) { const out = new Array(items.length); let i = 0; await Promise.all(Array.from({ length: conc }, async () => { while (i < items.length) { const k = i++; out[k] = await fn(items[k], k); } })); return out; }
 
 // Build the resident universe from the cached survivor set (surv_<key>.json produced by
 // the TVL filter). Warms each unique survivor token-pair into dex-lib resident EventPools.
-export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12, bmOpts = {}, coldRestore = null, coldSnapshot = null } = {}) {
+export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12, bmOpts = {}, coldRestore = null, coldSnapshot = null, shard = 0, nShard = 1 } = {}) {
   const ctx = await buildContext();
   const keys = dexKeys || ADAPTERS.map(a => a.key);
   process.env.HTTP_PROVIDER_1 = RPC;
@@ -46,6 +49,7 @@ export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, w
     for (const p of survs) { const k = pairKey(p.token0, p.token1); if (!pairs.has(k)) pairs.set(k, { token0: p.token0, token1: p.token1 }); }
   }
   let pairList = [...pairs.values()];
+  if (nShard > 1) pairList = pairList.filter(p => shardOf(pairKey(p.token0, p.token1), nShard) === shard); // idea#5 pool-shard
   if (samplePairs) pairList = pairList.slice(0, samplePairs);
 
   const dec = t => ctx.decCache.get(t.toLowerCase()) ?? 18;

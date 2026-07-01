@@ -22,12 +22,12 @@ import { ADAPTERS as ALL_ADAPTERS, setBlock, discover, discoverV3Group, computeT
 // idea#5: restrict this process to a subset of adapters so N workers can partition the universe
 const _KEYS = process.env.ADAPTER_KEYS ? process.env.ADAPTER_KEYS.split(',') : null;
 const ADAPTERS = _KEYS ? ALL_ADAPTERS.filter(a => _KEYS.includes(a.key)) : ALL_ADAPTERS;
-import { buildResidentUniverse } from './shared/residentUniverse.mjs';
+import { buildResidentUniverse, shardOf } from './shared/residentUniverse.mjs';
 import { buildAnchors } from './shared/ethPricing.js';
 
 const envi = (k, d) => process.env[k] ? Number(process.env[k]) : d;
 const A = envi('A', 25428624), RANGE = envi('RANGE', 1000), REFILTER = envi('REFILTER', 100);
-const SAMPLE = envi('SAMPLE', 0);
+const SAMPLE = envi('SAMPLE', 0), SHARD = envi('SHARD', 0), NSHARD = envi('NSHARD', 1);
 // clamp B to the current chain head — a range extending past head makes reth error ("block range
 // extends beyond current head"), which was crashing the last segment of Loop-2 (10000-blk) runs.
 const _headHex = await (await fetch(process.env.RPC_URL_MAINNET, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }) })).json();
@@ -42,7 +42,7 @@ fs.writeFileSync(RESULT, ''); const W = s => { fs.appendFileSync(RESULT, s + '\n
 
 // ---- COLD START at A ----
 const t0 = Date.now();
-const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, dexKeys: ADAPTERS.map(a => a.key), warmConc: envi('WARM_CONC', 12), bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
+const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, dexKeys: ADAPTERS.map(a => a.key), shard: SHARD, nShard: NSHARD, warmConc: envi('WARM_CONC', 12), bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
 const coldMs = Date.now() - t0;
 const dec = t => U.ctx.decCache.get(t.toLowerCase()) ?? 18;
 const graph = new Map(U.pairs.map(p => [pk(p.token0, p.token1), p]));
@@ -59,7 +59,7 @@ async function refilter(Bf) {
   U.ctx.anchors = await buildAnchors({ provider: U.ctx.provider, block: Bf }); U.ctx.ethUsd = U.ctx.anchors.ethUsd;
   const ta = Date.now() - t;  // buildAnchors
   const newPairs = []; let surv = 0;
-  const handle = s => { for (const p of s) { const k = pk(p.token0, p.token1); if (!graph.has(k)) { graph.set(k, p); newPairs.push(p); } } };
+  const handle = s => { for (const p of s) { const k = pk(p.token0, p.token1); if (NSHARD > 1 && shardOf(k, NSHARD) !== SHARD) continue; if (!graph.has(k)) { graph.set(k, p); newPairs.push(p); } } };
   let tv2 = Date.now();
   for (const a of ADAPTERS.filter(a => a.type === 'v2')) { const r = await computeTvl(await discover(a), 'v2', U.ctx, a.key); surv += r.survivors.length; handle(r.survivors); }
   tv2 = Date.now() - tv2;

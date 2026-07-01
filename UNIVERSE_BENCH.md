@@ -80,3 +80,11 @@ materialization+validity benchmark (full state IS resident across processes, no 
 under 2-worker reth contention (transient RPC error) — ReplayBlockManager had NO retry. Added retry
 to _post (network) + _call (rpc-error). Loop-1 idea#5 (1000-blk) is the clean validated result (2.5x).
 Reth is contended (~47% CPU, chain-following + heavy runs) making 10000-blk runs flaky regardless.
+
+### idea#5 pool-shard (NSHARD) — DID NOT HELP (finding)
+Hash-shard ALL pools across N workers (SHARD/NSHARD). NSHARD=4 Loop-2: WALL 131s (~1.2x) — WORSE
+than 2-way adapter-partition (100s, 1.57x). Reason: pool-sharding leaves the FILTER redundant (each
+shard runs the full per-adapter discover+TVL, since the filter is per-adapter-global), and N concurrent
+full filters contend reth — eating the materialize split. Adapter-partition shards the filter cleanly,
+so it wins. To break the V3-worker bound would need a COORDINATOR (1 shared filter + K materialize-only
+workers for UniV3 pools) — deferred (complex IPC). Shard code left opt-in (NSHARD=1 default = no effect).
