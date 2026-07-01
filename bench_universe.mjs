@@ -18,7 +18,10 @@ process.on('unhandledRejection', () => {});
 process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
 if (process.env.TVL_RESIDENT === undefined) process.env.TVL_RESIDENT = '1'; // opt#1: resident reserve/balance state across re-filters
 import fs from 'fs';
-import { ADAPTERS, setBlock, discover, discoverV3Group, computeTvl } from './shared/residentPipeline.mjs';
+import { ADAPTERS as ALL_ADAPTERS, setBlock, discover, discoverV3Group, computeTvl } from './shared/residentPipeline.mjs';
+// idea#5: restrict this process to a subset of adapters so N workers can partition the universe
+const _KEYS = process.env.ADAPTER_KEYS ? process.env.ADAPTER_KEYS.split(',') : null;
+const ADAPTERS = _KEYS ? ALL_ADAPTERS.filter(a => _KEYS.includes(a.key)) : ALL_ADAPTERS;
 import { buildResidentUniverse } from './shared/residentUniverse.mjs';
 import { buildAnchors } from './shared/ethPricing.js';
 
@@ -33,7 +36,7 @@ fs.writeFileSync(RESULT, ''); const W = s => { fs.appendFileSync(RESULT, s + '\n
 
 // ---- COLD START at A ----
 const t0 = Date.now();
-const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, warmConc: envi('WARM_CONC', 12), bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
+const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, dexKeys: ADAPTERS.map(a => a.key), warmConc: envi('WARM_CONC', 12), bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
 const coldMs = Date.now() - t0;
 const dec = t => U.ctx.decCache.get(t.toLowerCase()) ?? 18;
 const graph = new Map(U.pairs.map(p => [pk(p.token0, p.token1), p]));

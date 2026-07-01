@@ -61,3 +61,14 @@ generateState per survivor pool (skip getPoolPrices routing) — dex-lib-interna
 - re-filter (~22s): kept cheap by Loop-1 opts (#1-4), which carry over.
 - cold (~55s): routing-bound (direct-warm lever, dex-internal).
 Tractable in-scope safe levers exhausted; remaining are dex-lib-internal (direct-warm) or major (parallel/rust).
+
+### idea#5 parallelize-over-adapters — WORKED (2.5x), validity-exact
+Partition adapters across N worker processes (ADAPTER_KEYS env), run concurrently (_idea5_driver.sh).
+2-way (V3 | V2): worker A(V3) 30.4s, worker B(V2) 20.4s → **WALL 31s vs 78s single (2.5x)**.
+Validity EXACT: per-worker survivors match single (UniV3=1620/Panc=34/SushiV3=46; UniV2=4470/Sushi=156/...);
+combined steady-state logs 32016≈32740, pools-updated 1231≈1322. Double win: (a) parallel across cores
+(96GB RAM easily holds N copies), (b) partitioning REDUCES total warm — single getPoolPrices probes ALL
+adapters' fee-tiers per pair (~55s); per-adapter warm skips cross-adapter probing (V3 16.7s + V2 7.6s = 24s).
+CAVEAT: partitions live in separate processes → a UNIFIED cross-adapter quote (multi-hop spanning V2+V3)
+needs cross-process state (IPC/shared-mem) or running the quote in the owning process. Fine for the
+materialization+validity benchmark (full state IS resident across processes, no RPC). Scales to more workers.
