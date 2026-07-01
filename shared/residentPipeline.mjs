@@ -123,10 +123,13 @@ async function v2Layout(factory) {
 }
 async function discoverV2(a) {
   const N = Number(BigInt((await batchCall([{ to:a.factory, data:SEL.allPairsLength }]))[0]));
-  // opt#9: allPairs[] is append-only → reuse cached pools, scan only indices [len, N)
+  // opt#9: allPairs[] is append-only → reuse cached pools, scan only indices [len, N).
+  // opt#2 (universe): robust to going BACKWARD (re-filter at an earlier block than the cache) —
+  // the first N pairs are unchanged, so slice; never re-discover the whole array.
   const cache = loadDisc(a.key);
-  let pools = (cache && cache.len != null && cache.len <= N && Array.isArray(cache.pools)) ? cache.pools : [];
-  const from = pools.length ? cache.len : 0;
+  let pools = [];
+  if (cache && cache.len != null && Array.isArray(cache.pools)) pools = cache.len <= N ? cache.pools : cache.pools.slice(0, N);
+  const from = pools.length;
   if (from < N) {
     const L = await v2Layout(a.factory);
     const idx = Array.from({ length: N - from }, (_, i) => from + i);
