@@ -207,7 +207,7 @@ const _residentBal = new Map(); const _residentBalBlock = new Map(); // opt#1 re
 export async function getV3Balances(pools, cacheKey) {
   const name = 'v3bal_' + cacheKey;
   const RESIDENT = !!process.env.TVL_RESIDENT && !process.env.TVL_NO_CACHE;
-  const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
+  const addrToKey = getAddrToKey(cacheKey, pools);
   let raw, fromBlock = null;
   if (RESIDENT && _residentBal.has(name)) { raw = _residentBal.get(name); fromBlock = _residentBalBlock.get(name); }
   else {
@@ -263,6 +263,25 @@ export async function computeTvl(pools, type, ctx, key = 'default') {
 // since the last run — straight from the event payload, no reads — instead of re-reading
 // all 514k via getStorageAt. Cold (no cache) reads everything. Correctness: the last
 // Sync ≤ BLOCK for a pool is exactly its reserve at BLOCK (no Sync after = no change).
+// opt#4 (universe): cache per-adapter topology across re-filters, grown incrementally as pools
+// append — avoids rebuilding O(514k) Maps/Sets each segment. Two independent caches (only enabled
+// with TVL_RESIDENT to stay backward-compatible with the standalone benches).
+const _a2kCache = new Map(); // cacheKey -> { len, map }
+function getAddrToKey(cacheKey, pools) {
+  if (!process.env.TVL_RESIDENT) return new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
+  let e = _a2kCache.get(cacheKey);
+  if (!e || pools.length < e.len) { e = { len: 0, map: new Map() }; _a2kCache.set(cacheKey, e); }
+  for (let i = e.len; i < pools.length; i++) e.map.set(pools[i].address.toLowerCase(), pools[i].key);
+  e.len = pools.length; return e.map;
+}
+const _ttCache = new Map(); // cacheKey -> { len, set }
+function getTtTokens(cacheKey, pools, ANCH) {
+  if (!process.env.TVL_RESIDENT) { const s = new Set(); for (const p of pools) { const a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); if (!ANCH.has(a) && !ANCH.has(b)) { s.add(a); s.add(b); } } return s; }
+  let e = _ttCache.get(cacheKey);
+  if (!e || pools.length < e.len) { e = { len: 0, set: new Set() }; _ttCache.set(cacheKey, e); }
+  for (let i = e.len; i < pools.length; i++) { const p = pools[i], a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); if (!ANCH.has(a) && !ANCH.has(b)) { e.set.add(a); e.set.add(b); } }
+  e.len = pools.length; return e.set;
+}
 const M112 = (1n << 112n) - 1n;
 // opt#3 (universe): the Sync/V3-event delta getLogs is UNFILTERED (topic-only), so it's
 // identical across all adapters of a family. Memoize per (topic,from,to) so the 7 V2 (and 3
@@ -285,7 +304,7 @@ const _residentResBlock = new Map(); // name -> last-applied block
 async function getV2Reserves(pools, ctx, cacheKey) {
   const name = 'v2res_' + cacheKey;
   const RESIDENT = !!process.env.TVL_RESIDENT && !process.env.TVL_NO_CACHE;
-  const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
+  const addrToKey = getAddrToKey(cacheKey, pools);
   let res, fromBlock = null;
   if (RESIDENT && _residentReserves.has(name)) {           // reuse in-memory Map, no parse
     res = _residentReserves.get(name); fromBlock = _residentResBlock.get(name);
@@ -323,8 +342,7 @@ async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
   const ANCH = new Map(); for (const [addr, price] of ctx.anchors.prices) ANCH.set(addr.toLowerCase(), { price, dec: decCache.get(addr.toLowerCase()) ?? 18 });
   const TH = THRESHOLD_USD;
   // token-token tokens (topology — no reads)
-  const ttTokens = new Set();
-  for (const p of pools) { const a = p.token0.toLowerCase(), b = p.token1.toLowerCase(); if (!ANCH.has(a) && !ANCH.has(b)) { ttTokens.add(a); ttTokens.add(b); } }
+  const ttTokens = getTtTokens(cacheKey, pools, ANCH);
   // reserves RAW — incremental via Sync events on warm start (opt#10)
   let t0 = Date.now();
   const res = await getV2Reserves(pools, ctx, cacheKey);

@@ -84,7 +84,7 @@ for (let S = A; S < B; S += REFILTER) {
   // validity quote sample: direct WETH->USDC at segEnd (in-memory)
   let tq = Date.now(); const q = await U.quote(U.tok(WETH), U.tok(USDC), [0n, 10n ** 18n], segEnd); quoteSum += Date.now() - tq; quoteN++;
   const best = q.length ? Math.max(...q.map(p => Number(p.prices[1] || 0))) / 1e6 : 0;
-  W(`  seg [${S + 1}..${segEnd}]: materialize ${matMs}ms (${r.logs} logs, ${r.blocks} blk) | re-filter ${rf.filterMs}ms +${rf.newPairs} pairs | subs ${U.bm.subs.length} | ${best.toFixed(2)} USDC/WETH`);
+  W(`  seg [${S + 1}..${segEnd}]: materialize ${matMs}ms (fetch ${r.fetchMs}ms, ${r.logs} logs, ${r.blocks} blk) | re-filter ${rf.filterMs}ms +${rf.newPairs} pairs | subs ${U.bm.subs.length} | ${best.toFixed(2)} USDC/WETH`);
 }
 const loopMs = Date.now() - tLoop;
 W(`\nLOOP [${A}..${B}] (${RANGE} blk, re-filter/${REFILTER}): ${(loopMs/1000).toFixed(1)}s`);
