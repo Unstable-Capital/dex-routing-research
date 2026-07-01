@@ -217,10 +217,9 @@ export async function getV3Balances(pools, cacheKey) {
     if (cache && cache.block != null && cache.bal) { for (const [addr, v] of Object.entries(cache.bal)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); raw.set(k, { q0: BigInt(v.slice(0, c)), q1: BigInt(v.slice(c + 1)) }); } } fromBlock = cache.block; }
   }
   const stale = new Set(pools.filter(p => !raw.has(p.key)).map(p => p.key)); // new pools → read
-  if (fromBlock != null && fromBlock < BLOCK) { // pools with a balance event in (fromBlock,BLOCK] → re-read
-    const ranges = []; for (let f = fromBlock + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
-    const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [V3_BAL_EVENTS], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
-    for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (k) stale.add(k); }
+  if (fromBlock != null && fromBlock < BLOCK) { // pools with a balance event in (fromBlock,BLOCK] → re-read (shared getLogs, memoized)
+    const logs = await deltaLogs(V3_BAL_EVENTS, fromBlock, BLOCK);
+    for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (k) stale.add(k); }
   }
   const toRead = fromBlock == null ? pools : pools.filter(p => stale.has(p.key));
   await pMap(chunk(toRead, TUNE.tvlBatch / 2 | 0), async b => { const calls = []; for (const p of b) { calls.push({ to: p.token0, data: SEL.balanceOf + addrArg(p.address) }); calls.push({ to: p.token1, data: SEL.balanceOf + addrArg(p.address) }); } const r = await batchCall(calls); b.forEach((p, k) => { const a0 = r[2 * k], a1 = r[2 * k + 1]; let q0 = 0n, q1 = 0n; if (a0) { try { q0 = BigInt(a0); } catch {} } if (a1) { try { q1 = BigInt(a1); } catch {} } raw.set(p.key, { q0, q1 }); }); }, TUNE.tvlConc);
@@ -265,6 +264,19 @@ export async function computeTvl(pools, type, ctx, key = 'default') {
 // all 514k via getStorageAt. Cold (no cache) reads everything. Correctness: the last
 // Sync ≤ BLOCK for a pool is exactly its reserve at BLOCK (no Sync after = no change).
 const M112 = (1n << 112n) - 1n;
+// opt#3 (universe): the Sync/V3-event delta getLogs is UNFILTERED (topic-only), so it's
+// identical across all adapters of a family. Memoize per (topic,from,to) so the 7 V2 (and 3
+// V3) adapters share ONE fetch per segment instead of each re-fetching the same logs.
+const _deltaMemo = new Map(); // `${topic0set}-${from}-${to}` -> logs[]
+async function deltaLogs(topicList, fromBlock, toBlock) {
+  const key = topicList.join(',') + '-' + fromBlock + '-' + toBlock;
+  const hit = _deltaMemo.get(key); if (hit) return hit;
+  const ranges = []; for (let f = fromBlock + 1; f <= toBlock; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, toBlock)]);
+  const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [topicList], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+  const logs = chunks.flat();
+  _deltaMemo.clear(); _deltaMemo.set(key, logs); // keep only the latest segment's delta
+  return logs;
+}
 // opt#1 (universe loop): keep the parsed reserve Map RESIDENT in-process across re-filters.
 // Re-parsing the 33MB v2res cache to BigInt (+re-writing it) every 100-block re-filter was the
 // dominant loop cost; with TVL_RESIDENT set we parse once, reuse the Map, apply only the delta.
@@ -285,10 +297,9 @@ async function getV2Reserves(pools, ctx, cacheKey) {
       fromBlock = cache.block;
     }
   }
-  if (fromBlock != null && fromBlock < BLOCK) {             // apply Sync delta (fromBlock+1 .. BLOCK)
-    const ranges = []; for (let f = fromBlock + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
-    const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [SYNC_TOPIC], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
-    for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (!k) continue; const d = l.data; res.set(k, { r0: BigInt('0x' + d.slice(2, 66)) & M112, r1: BigInt('0x' + d.slice(66, 130)) & M112 }); }
+  if (fromBlock != null && fromBlock < BLOCK) {             // apply Sync delta (shared getLogs, memoized)
+    const logs = await deltaLogs([SYNC_TOPIC], fromBlock, BLOCK);
+    for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (!k) continue; const d = l.data; res.set(k, { r0: BigInt('0x' + d.slice(2, 66)) & M112, r1: BigInt('0x' + d.slice(66, 130)) & M112 }); }
   }
   const needFull = pools.filter(p => !res.has(p.key));      // pools new since the cache → full read
   if (needFull.length) {
@@ -323,6 +334,7 @@ async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
   await pMap(chunk(ttArr, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(t=>({to:t,data:SEL.decimals}))); b.forEach((t,k)=>{if(!r[k])return; let d;try{d=Number(BigInt(r[k]));}catch{return;} if(d>0&&d<=36)decCache.set(t,d);}); }, TUNE.tvlConc); // only cache SUCCESSFUL reads
   if (DBG) console.error(`    [tvl] decimals ${ttArr.length} (tt only) ${((Date.now()-t0)/1000).toFixed(1)}s`);
   // pass: anchor-paired value (×2) + collect token-token price basis
+  let tval = Date.now();
   const survivors = []; let computable = 0; const basis = new Map(); const ttPools = [];
   for (const p of pools) {
     const rr = res.get(p.key); if (!rr) continue;
@@ -344,6 +356,7 @@ async function computeTvlV2Fast(pools, ctx, cacheKey = 'default') {
     if (p1 != null) { v += p1 * Number(rr.r1) / 10 ** (decCache.get(b) ?? 18); sides++; }
     if (sides > 0) { computable++; const pv = sides === 2 ? v : 2 * v; if (pv * ethUsd >= TH) survivors.push(p); }
   }
+  if (DBG) console.error(`    [tvl] valuation ${pools.length} pools ${((Date.now()-tval)/1000).toFixed(2)}s`);
   return { computable, survivors, pricedTokens: ANCH.size + ttPrice.size };
 }
 

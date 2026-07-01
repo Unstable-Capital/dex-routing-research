@@ -48,13 +48,21 @@ async function refilter(Bf) {
   const t = Date.now();
   setBlock(Bf);
   U.ctx.anchors = await buildAnchors({ provider: U.ctx.provider, block: Bf }); U.ctx.ethUsd = U.ctx.anchors.ethUsd;
+  const ta = Date.now() - t;  // buildAnchors
   const newPairs = []; let surv = 0;
   const handle = s => { for (const p of s) { const k = pk(p.token0, p.token1); if (!graph.has(k)) { graph.set(k, p); newPairs.push(p); } } };
+  let tv2 = Date.now();
   for (const a of ADAPTERS.filter(a => a.type === 'v2')) { const r = await computeTvl(await discover(a), 'v2', U.ctx, a.key); surv += r.survivors.length; handle(r.survivors); }
+  tv2 = Date.now() - tv2;
+  let tv3 = Date.now();
   const grp = await discoverV3Group(ADAPTERS.filter(a => a.type === 'v3')); for (const a of ADAPTERS.filter(a => a.type === 'v3')) { const r = await computeTvl(grp.get(a.key), 'v3', U.ctx, a.key); surv += r.survivors.length; handle(r.survivors); }
+  tv3 = Date.now() - tv3;
+  if (process.env.RF_PROF) W(`      [rf-prof] anchors ${ta}ms | v2 ${tv2}ms | v3 ${tv3}ms`);
   const filterMs = Date.now() - t;
+  // warm newly-qualified pairs (cap so a small-SAMPLE run doesn't warm the whole universe)
+  const cap = envi('WARM_NEW_CAP', 1e9);
   const tw = Date.now(); let warmed = 0;
-  for (const p of newPairs) { try { const q = await U.quote(U.tok(p.token0), U.tok(p.token1), [0n, 10n ** BigInt(dec(p.token0))], Bf); if (q.length) warmed++; } catch {} }
+  for (const p of newPairs.slice(0, cap)) { try { const q = await U.quote(U.tok(p.token0), U.tok(p.token1), [0n, 10n ** BigInt(dec(p.token0))], Bf); if (q.length) warmed++; } catch {} }
   return { surv, newPairs: newPairs.length, warmed, filterMs, warmMs: Date.now() - tw };
 }
 
