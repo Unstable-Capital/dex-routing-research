@@ -88,3 +88,20 @@ shard runs the full per-adapter discover+TVL, since the filter is per-adapter-gl
 full filters contend reth — eating the materialize split. Adapter-partition shards the filter cleanly,
 so it wins. To break the V3-worker bound would need a COORDINATOR (1 shared filter + K materialize-only
 workers for UniV3 pools) — deferred (complex IPC). Shard code left opt-in (NSHARD=1 default = no effect).
+
+### Loop 2 summary
+Levers tested: head-clamp bugfix (enabled clean 10/10 runs), Loop-1 opts #1-4 (carry over, keep
+re-filter cheap), idea#5 adapter-partition (WORKED 1.57x, WALL 156.7->100s, bounded by V3 worker's
+tick-math materialize), idea#5 pool-shard (didn't help — redundant filter), retry reliability,
+cold-caching (routing-bound, didn't help). Tractable/safe in-scope levers exhausted.
+Remaining (all major/deferred): idea#7 non-JS processLog for V3 tick math (rewrite); coordinator +
+K UniV3 materialize-only workers to break the V3 bound (complex IPC); direct-generateState warming
+(dex-lib-internal). These overlap the eager/curve session's dex-lib work — coordinate.
+
+## Overall (both loops)
+- Harness: bench_universe.mjs — per-block full-state materialization, re-filter/N, per-adapter validity stats.
+- Loop 1 (1000/100): LOOP 54.6->23.1s (2.36x) via opts #1-4; +idea#5 -> TOTAL 78->31s (2.5x).
+- Loop 2 (10000/1000): TOTAL 156.7s single; idea#5 -> 100s (1.57x, V3-materialize-bound).
+- Committed opts: #1 resident state, #2 backward-discover, #3 shared delta-getLogs, #4 topology cache, idea#5 adapter-partition. Reliability: RPC retry (pipeline + ReplayBlockManager), head-clamp bugfix.
+- Documented no-improvements: TVL_CONC, WARM_CONC, TVL_BATCH, cold-caching, pool-shard.
+- Validity: per-adapter survivor counts identical across all runs (UniV2=4470 Sushi=156 Shiba=25 Verse=5 DefiSwap=6 Ring=0 Supernova=5 UniV3=1620 PancakeV3=34 SushiV3=46).
