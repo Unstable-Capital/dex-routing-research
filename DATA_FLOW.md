@@ -150,3 +150,18 @@ Sizing (this graph; scales UP with graph/event volume):
   (~6.3k pairs) is proportionally slower (more subscribed addresses -> more logs to stream).
 - Lever if too slow: shrink the graph to the pair's relevant subgraph (our TVL filter already
   bounds it), or accept approximate/spot pricing on quiet intervals.
+
+## Full-scale series (shared/_series_v2.mjs, _warm_probe.mjs) — periodic discover+filter
+- setBlock() makes the pipeline re-discover/re-filter at successive blocks in one process.
+- Series adds: re-filter every REFILTER blocks (configurable) -> new survivors warmed into dex-lib.
+
+MEASURED at full survivor scale (6360 survivors / 5989 pairs):
+- cold warm ALL pairs into dex-lib: **55.5s, 7564 pool subscribers, 946 MB RSS** (memory trivial vs 96GB).
+- 100-pair reference: per-10-blk refresh 0.16s, quote+BF 0.04s, 4.52 intervals/s.
+- re-filter (incremental full computeTvl over 1000 blk): ~2-4s + warm only genuinely-new pairs.
+
+PENDING: per-interval advanceTo at full 7564 subscribers hit a block-manager scaling wall —
+the multi-address eth_getLogs (union of 7564 addresses, ~10 chunks x AMM topics) is slow on
+reth. Fix = tune address-chunk size / query topic-first + client-filter (bounded work, not a
+fundamental limit). Fixes already applied: AMM topic filter (avoids feeding dex-lib unhandled
+V2 LP-Transfer events that trigger costly regeneration) + O(logs) dispatch via byAddr.

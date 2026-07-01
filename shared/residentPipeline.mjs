@@ -23,7 +23,12 @@ const DISC_DIR = process.env.DISC_CACHE_DIR || '/tmp/bench';
 function loadDisc(name) { try { return JSON.parse(fs.readFileSync(`${DISC_DIR}/disc_${name}.json`, 'utf8')); } catch { return null; } }
 function saveDisc(name, obj) { try { fs.mkdirSync(DISC_DIR, { recursive: true }); fs.writeFileSync(`${DISC_DIR}/disc_${name}.json`, JSON.stringify(obj)); } catch {} }
 
-export const BLOCK = process.env.BENCH_BLOCK ? Number(process.env.BENCH_BLOCK) : 25428624, BLOCK_HEX = '0x' + BLOCK.toString(16), THRESHOLD_USD = 10000;
+export let BLOCK = process.env.BENCH_BLOCK ? Number(process.env.BENCH_BLOCK) : 25428624;
+export let BLOCK_HEX = '0x' + BLOCK.toString(16);
+export const THRESHOLD_USD = 10000;
+// Move the target block within one process (for a historical series that re-discovers /
+// re-filters at successive blocks). Live `let` bindings mean all pipeline fns see the update.
+export function setBlock(b) { BLOCK = b; BLOCK_HEX = '0x' + b.toString(16); }
 const RPC = process.env.RPC_URL_MAINNET;
 
 // ---- TUNABLES (optimizations adjust these / the functions below) ----
