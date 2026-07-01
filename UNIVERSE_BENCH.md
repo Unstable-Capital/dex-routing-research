@@ -16,3 +16,4 @@ Validity (survivors/adapter, must be stable): UniV2=4470 Sushi=156 Shiba=25 Vers
 | 3 shared delta getLogs | memoize the unfiltered Sync/V3-event getLogs per segment so all 7 V2 (and 3 V3) adapters share one fetch instead of each re-fetching | 55.5s | 24.6s | WORKED. LOOP 27.9->24.6s. re-filter 1.75->1.5s/seg. survivors identical. |
 | 4 topology cache | cache per-adapter addrToKey + ttTokens across re-filters, grow incrementally (append-only) instead of rebuilding O(514k) each segment | 54.9s | 23.1s | WORKED. LOOP 24.6->23.1s. v2 phase 950->830ms/seg. survivors identical. |
 | - TVL_CONC sweep | re-filter getLogs/eth_call concurrency 32/64/96 | - | - | NO IMPROVEMENT (1667/1670/1626ms, flat). re-filter not concurrency-bound. Kept 32. |
+| - WARM_CONC sweep | cold-warm concurrency 12/24/48 | - | - | NO IMPROVEMENT (55.0/55.3/56.5s). Cold warm is reth-bound (generateState multicalls), not concurrency-bound. |
