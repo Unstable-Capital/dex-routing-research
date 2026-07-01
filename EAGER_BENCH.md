@@ -43,47 +43,44 @@ adapter per process for clean memory) + a getLogs steady-state probe. Block 2542
   quote — their true "quote-ready" cost is deferred, not captured by `init`. (UniV4 pool count 992
   is from the classifier; the per-process counter missed its singleton structure.)
 
-## Steady-state: processLog, and does warm scale with #blocks?
+## Steady-state: REAL dex-lib processLog per 1/10/100 blocks
 
-All event-driven → steady-state = `getLogs(new blocks)` + in-memory `processLog`. Measured
-(`bench_eager_steady.mjs`) the getLogs volume + cost each adapter must process per 1/10/100-block
-window from B (over ALL its subscribed addresses, no filter):
+Measured by driving dex-lib's actual `EventPool.update()` → `processLog` via
+`shared/replayBlockManager.mjs` (reused, not rebuilt). Fix vs the earlier attempt: install the
+`ReplayBlockManager` at B0 **before** init (so `getLatestBlockNumber()`=B0 → dex-lib treats B0 as
+"now" and `generateState`s at B0), and use `topics:null` (eager adapters have their own event
+signatures — not the V2/V3 `AMM_TOPICS`; a singleton PoolManager/Vault emits only handled events).
+Times are **getLogs + processLog together**, cumulative from B0:
 
-| adapter | subs | addrs | +1 blk | +10 blk | +100 blk |
+| adapter | subs | +1 blk | +10 blk | +100 blk | logs@100 |
 |---|---|---|---|---|---|
-| UniswapV4 | 1 | 1 | 11 log / 13ms | 112 log / 5ms | 1535 log / 37ms |
-| OSwap | 3 | 8 | 44 log / 21ms | 491 log / 7ms | 6027 log / 58ms |
-| LitePsm | 1 | 3 | 57 log / 19ms | 693 log / 10ms | 7666 log / 68ms |
-| BalancerV2 | 1 | 1 | 0 / 13ms | 0 / 2ms | 51 log / 11ms |
-| BalancerV3 | 2 | 4 | 0 / 13ms | 7 log / 3ms | 31 log / 13ms |
-| FluidDex | 49 | 49 | 0 / 17ms | 1 / 4ms | 21 log / 19ms |
-| MaverickV1 | 147 | 147 | 0 / 12ms | 0 / 3ms | 2 log / 20ms |
-| MaverickV2 | 62 | 62 | 0 / 18ms | 0 / 4ms | 5 log / 22ms |
-| AaveGsm | 2 | 3 | 2 log / 17ms | 6 log / 3ms | 130 log / 20ms |
-| Ekubo | 230 | 2 | 0 / 18ms | 0 / 1ms | 1 log / 10ms |
-| SolidlyV3 | 8 | 8 | 0 / 17ms | 0 / 3ms | 1 log / 14ms |
-| others (Synapse, AngleTransmuter, Cap, FluidDexLite, PancakeSwapV2*) | — | — | ~0 log / ~18ms | | |
+| UniswapV4 | 1 | 17ms | 32ms | **113ms** | 1535 |
+| LitePsm | 1 | 17ms | 32ms | **133ms** | 7666 |
+| AaveGsm | 2 | 16ms | 21ms | 53ms | 130 |
+| FluidDex | 49 | 14ms | 18ms | 45ms | 21 |
+| FluidDexLite | 2 | 14ms | 17ms | 39ms | 36 |
+| BalancerV2 | 1 | 9ms | 11ms | 38ms | 51 |
+| MaverickV2 | 62 | 15ms | 18ms | 38ms | 5 |
+| MaverickV1 | 147 | 11ms | 14ms | 34ms | 2 |
+| BalancerV3 | 2 | 11ms | 18ms | 33ms | 31 |
+| AngleTransmuter | 2 | 14ms | 16ms | 28ms | 4 |
+| SolidlyV3 | 8 | 13ms | 16ms | 29ms | 1 |
+| Ekubo | 230 | 14ms | 16ms | 26ms | 1 |
+| Cap | 1 | 13ms | 15ms | 23ms | 8 |
+| Synapse | 1 | 13ms | 16ms | 22ms | 0 |
+| AngleStakedStableUSD/EUR | 1 | 13ms | 16ms | 21ms | 0 |
+| **PancakeSwapV2, CurveV1, OSwap** | **0** | — lazy-state: register no subscribers at init; nothing to replay until pools are warmed | | | |
 
+- **Validated exact:** UniV4 replay(B0→+100) quote == fresh `init`(+100) quote (1588948885 ==
+  1588948885). dex-lib's incremental processLog matches a full re-generate at the target block.
 - **YES — steady-state scales with #blocks**, via **log count** (∝ blocks × activity): UniV4 ~15
-  logs/block, OSwap ~60/block, LitePsm ~77/block; most others <1/block.
-- The **getLogs** RPC is one call/cycle and stays small (**2–70ms even for 100 blocks**; latency-
-  bound, not volume-bound at this scale — note +10 is often faster than +1 due to reth caching).
-- **processLog** applies each log in memory (~0.2ms/log rough). So per-block steady-state ≈ getLogs
-  (~10–20ms) + processLog (busiest ~15 logs/block → ~3ms; OSwap/LitePsm ~60–77/block → ~12–15ms).
-  **≈ 10–35ms/block**, all under 100ms.
-- Notes: `CurveV1` collected 0 subscribers (lazy event pools, none active at init → nothing to
-  watch). `PancakeSwapV2`* exposes 1 subscriber/1 addr with 0 logs — its subscriber model differs
-  (not per-pair here). Per-pool adapters (Maverick 62–147, FluidDex 49) getLogs their whole address
-  list in one call, still fast.
-
-### Measurement caveat (honest)
-I did **not** drive dex-lib's real `update()`/`processLog` historically. dex-lib inits state at the
-**live head** and `setState` won't move a singleton's state *backward* to B (and `generateState(B)`
-returned empty for UniV4) — historical replay is blocked by dex-lib's head-oriented design. So the
-`getLogs`+log-volume above is solid; the `processLog` wall-time (~0.2ms/log) is an estimate. A clean
-processLog number needs **live-head** operation (wait for real blocks) or a **pinned-provider**
-harness — best done in the shared dex-lib EventPool universe. After each update the state is current
-→ **quote-ready** (the resident-universe demo already quotes `1 WETH→USDC` in ~3ms).
+  logs/block, LitePsm ~77/block; most others <1/block.
+- **But it's cheap:** even the busiest are **≤133ms for 100 blocks** (~1ms/block amortized incl
+  getLogs). processLog itself is ~0.015–0.05ms/log in memory (UniV4 1535 logs, LitePsm 7666 logs).
+  Per-block ≈ **10–20ms**, dominated by getLogs latency for quiet adapters.
+- **Lazy-state adapters** (PancakeSwapV2, CurveV1, OSwap) register no EventPool subscribers at init
+  — state (and log subscription) is created on first quote. Their steady-state can't be replayed
+  until pools are warmed; once warmed they behave like the others.
 
 ## Should we reimplement eager steady-state ourselves? — NO
 
