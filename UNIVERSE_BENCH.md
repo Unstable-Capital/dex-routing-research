@@ -26,7 +26,9 @@ Validity (survivors/adapter, must be stable): UniV2=4470 Sushi=156 Shiba=25 Vers
 
 | iter | change | COLD | LOOP | notes |
 |---|---|---|---|---|
-| 0 baseline (carries Loop-1 opts #1-4) | RANGE=10000/REFILTER=1000 | 57.5s | ~105s | Per 1000-blk segment: materialize ~8.3s (fetch only 0.7s → **processLog CPU over ~33k logs, 0.24ms/log**), re-filter ~2.2s. **Bottleneck SHIFTED to materialize processLog CPU (~83s of loop)**; re-filter now minority (~22s). Survivors identical (valid). Runs slow/flaky under reth contention (reth 47% CPU, chain-following). |
+| 0 baseline (clamped to head; carries Loop-1 opts #1-4) | RANGE=10000/REFILTER=1000 (clamps to ~9447 blk, head limit) | 54.7s | 102.0s | CLEAN total 156.7s. |
+| bugfix | clamp B to chain head (range past head made reth error, crashed last segment of ALL prior Loop-2 runs) | - | - | Loop-2 now completes 10/10. |
+| idea#5 (2-way V3\|V2) | partition adapters across worker processes | - | WALL 100s | WORKED 1.57x (156.7->100s). Bounded by V3 worker (99.7s, UniV3 tick-math materialize). 10/10 segs, retry+clamp fixed crashes. | Per 1000-blk segment: materialize ~8.3s (fetch only 0.7s → **processLog CPU over ~33k logs, 0.24ms/log**), re-filter ~2.2s. **Bottleneck SHIFTED to materialize processLog CPU (~83s of loop)**; re-filter now minority (~22s). Survivors identical (valid). Runs slow/flaky under reth contention (reth 47% CPU, chain-following). |
 
 Loop-2 finding: the materialize (dex-lib per-event processLog, single-threaded JS) is the wall.
 Levers: idea#5 parallelize-over-range (N worker processes over sub-ranges — CPU parallelizes across

@@ -27,7 +27,13 @@ import { buildAnchors } from './shared/ethPricing.js';
 
 const envi = (k, d) => process.env[k] ? Number(process.env[k]) : d;
 const A = envi('A', 25428624), RANGE = envi('RANGE', 1000), REFILTER = envi('REFILTER', 100);
-const B = A + RANGE, SAMPLE = envi('SAMPLE', 0);
+const SAMPLE = envi('SAMPLE', 0);
+// clamp B to the current chain head — a range extending past head makes reth error ("block range
+// extends beyond current head"), which was crashing the last segment of Loop-2 (10000-blk) runs.
+const _headHex = await (await fetch(process.env.RPC_URL_MAINNET, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_blockNumber', params: [] }) })).json();
+const HEAD = Number(BigInt(_headHex.result));
+const B = Math.min(A + RANGE, HEAD);
+if (B < A + RANGE) console.error(`[note] clamped B to head ${HEAD} (wanted ${A + RANGE}); range=${B - A} blocks`);
 const WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
 const pk = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('-');
 const mb = () => Math.round(process.memoryUsage().rss / 1048576);
