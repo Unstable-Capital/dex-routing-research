@@ -1,0 +1,91 @@
+# Data Flow — discover → filter → warm
+
+All RPC hits one local reth archive node (`http://127.0.0.1:8545`), JSON-RPC batched
+(~800/req) with 32-way concurrency. Two paths per stage: **COLD** (empty cache, first
+build) and **STEADY** (incremental refresh — only process what changed since last run).
+Caches are JSON files under `/tmp/bench/` (`disc_*`, `decimals.json`). Anchors =
+WETH/USDC/USDT/DAI/WBTC.
+
+---
+
+## Stage 1 — DISCOVER (enumerate every pool → {token0, token1, address})
+
+### V2 family (enumerable via factory)
+- `eth_call allPairsLength()` on factory → N.
+- **COLD:** read `allPairs[i]`, i∈[0,N), via `eth_getStorageAt` on the array slot
+  (auto-detected per fork: UniV2=slot3, Sushi=slot4 …; falls back to `eth_call allPairs(i)`
+  if layout is non-standard). Then per pair, read token0/token1 via `eth_getStorageAt`
+  slots 6/7 (fallback `eth_call token0()/token1()`).
+- **STEADY:** re-read `allPairsLength` only; read indices [cachedN, N) → append new pairs.
+- *Processing:* decode 32-byte words → addresses; drop zero addresses.
+
+### V3 family (NOT enumerable — no on-chain list)
+- `eth_getLogs` for the `PoolCreated` topic across **all 3 factories in one call**
+  (multi-address), chunked 500k blocks × 32 concurrent.
+- **COLD:** scan full history (factory-deploy block → head). ~150–200s — the one expensive
+  step; reth has no log index so this is a per-block bloom scan.
+- **STEADY:** scan only (lastScannedBlock+1 → head) → append new pools.
+- *Processing:* token0/token1/fee from log `topics`, pool address from log `data`.
+
+**Cache:** discovered pools + last block/index → `disc_<key>.json`. This IS the persisted
+pool index; the full scan is paid once.
+
+---
+
+## Stage 2 — FILTER (compute TVL, keep ≥ $10k)
+
+Shared prep: `buildAnchors` reads Chainlink ETH/USD + BTC/USD feeds → ethUsd + anchor token
+prices. `eth_call decimals()` for uncached tokens → **`decimals.json`** (immutable, cached
+forever; only successful reads cached).
+
+### V2 — reserves
+- **COLD:** `eth_getStorageAt` slot 8 per pool (packs reserve0|reserve1|ts in one word;
+  fallback `eth_call getReserves()`).
+- **STEADY:** `eth_getLogs` `Sync` topic since lastBlock → **the event payload carries the
+  new reserves**, so changed pools are updated with no re-read; unchanged pools reuse cache.
+- *Valuation:* constant-product pools are balanced → TVL = 2 × (anchorReserve/10^dec ×
+  anchorPrice). Only ~1.4% token↔token pools need a derived price (from their deepest anchor
+  pool). Decimals needed only for those tokens.
+
+### V3 — balances
+- **COLD:** `eth_call balanceOf(pool)` on **both** tokens per pool (concentrated liquidity →
+  sides aren't equal, must read both).
+- **STEADY:** `eth_getLogs` pool events (`Swap/Mint/Burn/Collect/Flash/CollectProtocol`)
+  since lastBlock → re-read `balanceOf` for **only** those active pools; reuse cache for the
+  rest. (Caveat: rebasing tokens drift <0.1% with no event — never flips a survivor;
+  `V3_BAL_MAXAGE` forces a periodic full re-read.)
+- *Valuation:* value both sides via anchor-price propagation.
+
+**Output:** pools with TVL ≥ $10k → survivors, cached per adapter.
+
+---
+
+## Stage 3 — WARM (make survivors quotable)
+
+### V2 (0.3%-fee forks)
+- Local constant-product quote from the resident reserves — **no RPC**:
+  `out = amountIn·997·r1 / (r0·1000 + amountIn·997)`. Verified bit-exact vs dex-lib.
+
+### V3 (+ Supernova, non-standard fee)
+- `paraswap-dex-lib quoteSpecificPool` per survivor (dex-lib fetches pool state internally).
+- **STEADY:** re-warm only new / event-active survivors (same V3 events as Stage 2); reuse
+  cached ok/fail. Same block → re-warm nothing.
+
+---
+
+## Per-protocol difference, in one line each
+
+| | V2 | V3 |
+|---|---|---|
+| enumerate | `allPairs[]` (storage read) | `getLogs PoolCreated` (no list) |
+| reserves | slot-8 storage read | `balanceOf` both sides |
+| incremental signal | `Sync` event (carries reserves) | pool events (must re-read balances) |
+| valuation | anchor-side ×2 (balanced) | both sides (concentrated) |
+| warm | local math, no RPC | dex-lib quote |
+
+## Cold vs steady, end to end
+- **COLD (build once):** ~200s — dominated by the V3 `getLogs` history scan.
+- **STEADY (refresh):** ~3s at the chain head, scaling with #blocks since last update and
+  how many pools traded in them. Each stage touches only the delta.
+
+See `OPTIMIZATION_SUMMARY.md` (what/why) and `BENCH_LOG.md` (per-iteration timings).
