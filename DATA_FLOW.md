@@ -112,3 +112,23 @@ Result (warm@B0 120 pairs → 385 pool subscribers, replay 300 blocks):
 - correctness: incrementally-updated quote == fresh full-warm quote (1588.64 == 1588.64) — dex-lib processLog is exact.
 - cost: 72,861 logs / 300 blocks / 385 pools = 5.55s (~18.5 ms/block amortized). Live 1-block updates are far cheaper (one block's logs + header).
 - our infra's remaining job: discover + TVL-filter (membership); dex-lib owns per-pool quote-state upkeep.
+
+## Head-to-head: arch-1 vs arch-2 across deltas (shared/_bench_arch12.mjs)
+Same 200 survivor pairs warmed @B0, cost to update state over N blocks:
+
+| delta | arch-1 (ours, filter) | arch-2 (dex-lib, quote-state) |
+|---|---|---|
+| 1   | 0.03s (3 active, 6 balanceOf)  | 0.02s (191 logs) |
+| 10  | 0.01s (10 active, 20 reads)    | 0.16s (2,171 logs) |
+| 100 | 0.07s (34 active, 68 reads)    | 1.97s (26,809 logs) |
+| 300 | 0.14s (42 active, 84 reads)    | 5.61s (72,935 logs) |
+
+Why they differ: arch-1 cost ∝ ACTIVE-POOL count — it needs only each changed pool's
+END-STATE balance, so one re-read per active pool regardless of trade count. arch-2 cost
+∝ EVENT count — tick-exact quote state must processLog EVERY trade.
+Implications:
+- Live (1-block) tick: both ~instant; replay is fine.
+- Large catch-up: replaying every event (dex-lib default) gets expensive; re-fetching
+  state (generateState / arch-1-style re-read) scales with active pools instead and wins.
+- Filtering (TVL) is inherently cheaper than quote-state upkeep — you can skip intermediate
+  trades and read the end state. Exact quoting cannot skip trades (or must re-fetch).
