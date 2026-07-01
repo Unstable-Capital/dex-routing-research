@@ -131,6 +131,27 @@ Key facts:
   (Balancer, and anything not on TheGraph). State can be pinned to B0 (`generateState(B0)`);
   membership pinning is the harder half and is only free for the TheGraph adapters.
 
+## KNOWN GAP (lesser priority — solve eventually): block-pinned historical eager membership
+
+**Not a live problem.** Live membership is self-maintained by dex-lib (Balancer internal
+`setInterval`; UniV4/Maverick/Solidly per-token subgraph queries), so live operation is fine and
+needs no periodic re-query from us.
+
+**The gap is historical backtests only.** A historical series at block B0 can pin pool *state*
+(`generateState(B0)`), but the *membership list* from the subgraph/API is fetched as "now," not
+as-of-B0 — so a backtest would include pools that didn't exist at B0 and miss ones since removed.
+Faithful historical membership needs a block-scoped source, which differs by adapter:
+
+| adapter group | historical membership source | effort |
+|---|---|---|
+| UniV4, MaverickV1/V2, SolidlyV3 (raw TheGraph) | add `block:{ number: B0 }` to the subgraph query (TheGraph time-travel) | low — one query arg; needs `apiKeyTheGraph`; watch subgraph pruning/time-travel depth for very old B0 |
+| BalancerV2/V3 (custom `api-v3.balancer.fi`) | API has no block param → scan Vault `PoolRegistered` events on-chain up to B0 (from the node) | medium — on-chain event scan + decode |
+| Curve/Ekubo/Fluid/PSMs (config/on-chain) | already block-agnostic (fixed list) or on-chain at B0 | none |
+
+**When to fix:** only when we run historical eager backtests/series (the lazy pipeline already does
+block-pinned discovery from the node; this is the eager analog). Until then, live is unaffected and
+a same-block resident universe (build+quote at one block) is exact. Tracked here so it isn't lost.
+
 ## Should we reimplement eager steady-state ourselves? — NO
 
 - Event steady-state = `getLogs(1 block)` + in-memory `processLog`. dex-lib already does exactly
