@@ -125,7 +125,7 @@ export class ReplayBlockManager {
         for (const [sub, mine] of bucket) { await sub.update(mine, blockHeaders); this.stats.updateCalls++; applied += mine.length; }
       }
       this._blockNumber = b;
-      if (onBlock) await onBlock(b, { logs: blockLogs ? blockLogs.length : 0 });
+      if (onBlock) await onBlock(b, { logs: blockLogs ? blockLogs.length : 0, blockLogs: blockLogs || [] });
     }
     this.stats.advances++; this.stats.logsApplied += applied;
     return { blocks: toBlock - from + 1, logs: logs.length, applied, fetchMs, totalMs: Date.now() - t0 };

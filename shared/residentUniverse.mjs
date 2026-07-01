@@ -24,14 +24,14 @@ async function pMap(items, fn, conc) { const out = new Array(items.length); let 
 
 // Build the resident universe from the cached survivor set (surv_<key>.json produced by
 // the TVL filter). Warms each unique survivor token-pair into dex-lib resident EventPools.
-export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12 } = {}) {
+export async function buildResidentUniverse({ block, dexKeys, samplePairs = 0, warmConc = 12, bmOpts = {} } = {}) {
   const ctx = await buildContext();
   const keys = dexKeys || ADAPTERS.map(a => a.key);
   process.env.HTTP_PROVIDER_1 = RPC;
   const pricing = await createPricingSystem({ mainnet: RPC });
   // Install a real block manager BEFORE init/warm so every EventPool subscribes to it (not
   // the dummy). It then drives dex-lib's incremental state via advanceTo()/startLive().
-  const bm = new ReplayBlockManager(RPC, block);
+  const bm = new ReplayBlockManager(RPC, block, bmOpts);
   pricing.systems.mainnet.helper.blockManager = bm;
   await pricing.initAll({ chain: 'mainnet', dexKeys: keys });
 
