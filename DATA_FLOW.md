@@ -178,3 +178,14 @@ per block ~= 0.09s/10 (refresh+quote) + 4.2s/1000 (re-filter) = ~0.0133 s/block.
 Note: quote here is the DIRECT pair (0.003s); a full BF-PFW over a scoped subgraph adds ~0.04s/interval
 (from the 100-pair run) — for a per-10-block year with real BF that's ~+3h. Refresh (getLogs round-trip +
 processLog) is the recurring cost; batching wider windows amortizes the getLogs latency.
+
+## Per-1-block vs per-10-block granularity (measured, full 7564-sub set)
+- per-1-block: 10x advanceTo(+1)/10blk = refresh 0.14s + quote 0.02s = 15.6 ms/block
+- per-10-block: 1x advanceTo(+10)      = refresh 0.09s + quote 0.003s = 9.3 ms/block
+Refresh is ~granularity-INDEPENDENT (processLog applies same total events; 1-block getLogs is
+cheap ~0.01s, not round-trip-bound). Quote cost scales 10x with granularity but is tiny for a
+direct quote (0.002s). So per-block only adds ~50% with a direct quote.
+Sizing 1 year: per-10-block ~9.9h vs per-1-block ~14.6h (direct quote).
+BUT full BF-PFW per quote (~0.04s) makes the quote dominate -> per-block ~10x the quote work:
+1 year with BF: per-10-block ~13h vs per-1-block ~30h. Rule: refresh is ~free per-block; the
+granularity cost is entirely in how expensive each per-block quote is.
