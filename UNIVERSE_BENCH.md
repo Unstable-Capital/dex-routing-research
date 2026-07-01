@@ -23,3 +23,13 @@ Validity (survivors/adapter, must be stable): UniV2=4470 Sushi=156 Shiba=25 Vers
 4 committed opts: LOOP 54.6->23.1s (2.36x), survivors identical every run (valid). COLD 54.9s (reth-bound, cacheable in principle via PoolState serialization — deep dex-lib coupling, deferred). Remaining big ideas (parallelize-over-range #5, cold-state-cache, non-JS #7) are major undertakings — deferred; tractable levers exhausted.
 
 ## Loop 2: RANGE=10000, REFILTER=1000 (A=25428624)
+
+| iter | change | COLD | LOOP | notes |
+|---|---|---|---|---|
+| 0 baseline (carries Loop-1 opts #1-4) | RANGE=10000/REFILTER=1000 | 57.5s | ~105s | Per 1000-blk segment: materialize ~8.3s (fetch only 0.7s → **processLog CPU over ~33k logs, 0.24ms/log**), re-filter ~2.2s. **Bottleneck SHIFTED to materialize processLog CPU (~83s of loop)**; re-filter now minority (~22s). Survivors identical (valid). Runs slow/flaky under reth contention (reth 47% CPU, chain-following). |
+
+Loop-2 finding: the materialize (dex-lib per-event processLog, single-threaded JS) is the wall.
+Levers: idea#5 parallelize-over-range (N worker processes over sub-ranges — CPU parallelizes across
+cores; BUT each worker pays cold-warm ~57s which is reth-bound and contends → needs cold-state-caching
+to fully pay off) and idea#7 (non-JS processLog). Both major. Loop-1 opts (resident/backward/shared-
+getLogs/topology) carry over and keep the re-filter cheap at this scale too.

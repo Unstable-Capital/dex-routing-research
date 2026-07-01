@@ -33,7 +33,7 @@ fs.writeFileSync(RESULT, ''); const W = s => { fs.appendFileSync(RESULT, s + '\n
 
 // ---- COLD START at A ----
 const t0 = Date.now();
-const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
+const U = await buildResidentUniverse({ block: A, samplePairs: SAMPLE, warmConc: envi('WARM_CONC', 12), bmOpts: { addrChunk: envi('BM_ADDRCHUNK', 800), logChunk: envi('BM_LOGCHUNK', 5000), conc: envi('BM_CONC', 16) } });
 const coldMs = Date.now() - t0;
 const dec = t => U.ctx.decCache.get(t.toLowerCase()) ?? 18;
 const graph = new Map(U.pairs.map(p => [pk(p.token0, p.token1), p]));
