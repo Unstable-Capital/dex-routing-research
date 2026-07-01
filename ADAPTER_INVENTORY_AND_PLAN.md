@@ -44,8 +44,12 @@ STEADY: state update  ( EVENT-driven  OR  POLL-driven )
 
 | mechanism | adapters (examples) | steady-state cost | freshness |
 |---|---|---|---|
-| **EVENT** (StatefulEventSubscriber → `processLog`) | UniswapV4(992), BalancerV2(183)/V3(25), MaverickV1(147)/V2(61), SolidlyV3(24), Ekubo(230), FluidDex(48), PancakeSwapV2(4692) | process new-block logs for touched pools (cheap, ~ms/block) | real-time (per block) |
-| **POLL** (StatePollingManager → periodic `eth_call`) | **CurveV1(36), CurveV1Factory, CurveV1StableNg** | batched `eth_call` of every pool's state each interval | stale up to poll interval |
+| **EVENT** (StatefulEventSubscriber → `processLog`) | UniswapV4(992), BalancerV2(183)/V3(25), MaverickV1(147)/V2(61), SolidlyV3(24), Ekubo(230), FluidDex(48), PancakeSwapV2(4692), **CurveV1(36 — eager, curated config list)** | process new-block logs for touched pools (cheap, ~ms/block) | real-time (per block) |
+| **POLL** (StatePollingManager → periodic `eth_call`) | **CurveV1Factory, CurveV1StableNg** (both LAZY) | batched `eth_call` of every pool's state each interval | stale up to poll interval |
+
+> Curve spans 3 adapters: **CurveV1** = eager + static (hardcoded ~36 pools) + **event**-driven;
+> **CurveV1Factory / CurveV1StableNg** = lazy (on-chain `pool_list`) + **poll**-driven. So
+> "poll vs event" is per-adapter, not per-protocol.
 
 (BalancerV2 also *discovers* its pool list from an off-chain API/subgraph, not on-chain —
 another discovery variant to note.)
