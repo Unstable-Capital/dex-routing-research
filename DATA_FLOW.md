@@ -160,8 +160,21 @@ MEASURED at full survivor scale (6360 survivors / 5989 pairs):
 - 100-pair reference: per-10-blk refresh 0.16s, quote+BF 0.04s, 4.52 intervals/s.
 - re-filter (incremental full computeTvl over 1000 blk): ~2-4s + warm only genuinely-new pairs.
 
-PENDING: per-interval advanceTo at full 7564 subscribers hit a block-manager scaling wall —
-the multi-address eth_getLogs (union of 7564 addresses, ~10 chunks x AMM topics) is slow on
-reth. Fix = tune address-chunk size / query topic-first + client-filter (bounded work, not a
-fundamental limit). Fixes already applied: AMM topic filter (avoids feeding dex-lib unhandled
-V2 LP-Transfer events that trigger costly regeneration) + O(logs) dispatch via byAddr.
+CONFIRMED full-scale (clean run, topic-filter fix):
+- per-10-block interval: **refresh 0.09s** (~360 logs, ~200 updates over 7564 subs) + quote 0.003s.
+- re-filter over 1000 blocks: **4.2s** -> 6370 survivors, only **5 NEW pairs** (membership changes slowly),
+  warmed in 0.1s. RSS ~1.5GB.
+- The earlier "hang" was NOT reth getLogs (10-block range is cheap) — it was dex-lib REGENERATING state
+  from unhandled V2 LP-Transfer events. The AMM topic filter (only feed handled events) fixed it.
+
+### Sizing (per-10-block quotes, full 7564-sub resident set, re-filter every 1000 blk)
+per block ~= 0.09s/10 (refresh+quote) + 4.2s/1000 (re-filter) = ~0.0133 s/block. Plus one-time 56s warm.
+| range | time |
+|---|---|
+| 1 day (7,200 blk) | ~1.6 min |
+| 1 week (50,400) | ~11 min |
+| 1 month (216,000) | ~48 min |
+| 1 year (2.63M) | ~9.7 h |
+Note: quote here is the DIRECT pair (0.003s); a full BF-PFW over a scoped subgraph adds ~0.04s/interval
+(from the 100-pair run) — for a per-10-block year with real BF that's ~+3h. Refresh (getLogs round-trip +
+processLog) is the recurring cost; batching wider windows amortizes the getLogs latency.
