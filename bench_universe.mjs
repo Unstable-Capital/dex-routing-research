@@ -16,6 +16,7 @@
 import 'dotenv/config';
 process.on('unhandledRejection', () => {});
 process.env.HTTP_PROVIDER_1 = process.env.RPC_URL_MAINNET;
+if (process.env.TVL_RESIDENT === undefined) process.env.TVL_RESIDENT = '1'; // opt#1: resident reserve/balance state across re-filters
 import fs from 'fs';
 import { ADAPTERS, setBlock, discover, discoverV3Group, computeTvl } from './shared/residentPipeline.mjs';
 import { buildResidentUniverse } from './shared/residentUniverse.mjs';

@@ -5,7 +5,7 @@ import fs from 'fs';
 import { buildResidentUniverse } from './shared/residentUniverse.mjs';
 import { ADAPTERS, setBlock, discover, discoverV3Group, computeTvl } from './shared/residentPipeline.mjs';
 import { buildAnchors } from './shared/ethPricing.js';
-const R = '/tmp/warm.txt'; fs.writeFileSync(R, ''); const W = s => fs.appendFileSync(R, s + '\n');
+const R = process.env.RF || '/tmp/warm.txt'; fs.writeFileSync(R, ''); const W = s => fs.appendFileSync(R, s + '\n');
 const mb = () => Math.round(process.memoryUsage().rss / 1048576);
 const B0 = 25428624, WETH = '0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2', USDC = '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48';
 const pk = (a, b) => [a.toLowerCase(), b.toLowerCase()].sort().join('-');
@@ -17,15 +17,17 @@ const graph = new Map(U.pairs.map(p => [pk(p.token0, p.token1), p]));
 W(`WARM ${U.warmed} pairs, ${U.bm.subs.length} subs, ${(U.warmMs / 1000).toFixed(1)}s, ${mb()}MB`);
 const directRate = async B => { const q = await U.quote(U.tok(WETH), U.tok(USDC), [0n, 10n ** 18n], B); return q.length ? Math.max(...q.map(p => Number(p.prices[1] || 0))) / 1e6 : 0; };
 
-// per-interval state refresh + quote (10-block steps)
+// per-interval state refresh + quote — INTERVAL and count configurable
+const INT = Number(process.argv[3] || 10), NINT = Number(process.argv[4] || 3);
 try {
-for (let i = 1; i <= 3; i++) {
-  const B = B0 + i * 10;
-  let t = Date.now(); const adv = await U.advanceTo(B); const rm = Date.now() - t;
-  W(`interval +10 @${B}: refresh ${(rm / 1000).toFixed(2)}s (${adv.logs} logs, ${U.bm.stats.updateCalls} updates)`);
-  t = Date.now(); const rate = await directRate(B); const qm = Date.now() - t;
-  W(`   quote ${(qm / 1000).toFixed(3)}s | ${rate.toFixed(2)} USDC/WETH`);
+let tRefTot = 0, tQTot = 0, logTot = 0;
+for (let i = 1; i <= NINT; i++) {
+  const B = B0 + i * INT;
+  let t = Date.now(); const adv = await U.advanceTo(B); const rm = Date.now() - t; tRefTot += rm; logTot += adv.logs;
+  t = Date.now(); const rate = await directRate(B); const qm = Date.now() - t; tQTot += qm;
+  if (i <= 3 || i === NINT) W(`  +${INT} @${B}: refresh ${(rm / 1000).toFixed(3)}s (${adv.logs} logs) quote ${(qm / 1000).toFixed(3)}s ${rate.toFixed(2)}`);
 }
+W(`INT=${INT} x${NINT} (${INT*NINT} blk): refresh TOTAL ${(tRefTot/1000).toFixed(2)}s + quote ${(tQTot/1000).toFixed(2)}s, ${logTot} logs => ${((tRefTot+tQTot)/(INT*NINT)).toFixed(1)} ms/block`);
 } catch (e) { W(`INTERVAL ERROR: ${(e.message||e).toString().slice(0,200)}`); }
 
 // one periodic re-filter over 1000 blocks

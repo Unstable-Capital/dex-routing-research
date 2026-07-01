@@ -11,3 +11,4 @@ Validity (survivors/adapter, must be stable): UniV2=4470 Sushi=156 Shiba=25 Vers
 | iter | change | COLD | LOOP | notes |
 |---|---|---|---|---|
 | 0 baseline | full re-filter every 100 | 54.9s | 54.6s | LOOP breakdown: re-filter ~45s (17.3 first cold + ~3.1×9), materialize ~8.3s (~8ms/blk), quote 1.6ms. re-filter = 82% of loop, finds +5 pairs then +0. |
+| 1 resident state | TVL_RESIDENT: keep reserve/balance Maps in-memory across re-filters (parse 33MB once, apply only delta; skip re-write) | 55.1s | 40.9s | WORKED. re-filter seg 2-10: 3.1s->1.8s. survivors identical. first re-filter still 16.5s (cold cache align). |

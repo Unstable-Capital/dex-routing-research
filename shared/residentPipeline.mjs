@@ -200,25 +200,29 @@ export async function discoverV3Group(adapters) {
 // (see _test_v3surv.mjs). A periodic full re-scan (DISC bound below) caps long-run drift.
 const V3_BAL_EVENTS = ['0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67', '0x7a53080ba414158be7ec69b987b5fb7d07dee101fe85488f0853ae16239d0bde', '0x0c396cd989a39f4459b5fa1aed6a9a8dcdbc45908acfd67e028cd568da98982c', '0x70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0', '0xbdbdb71d7860376ba52b25a5028beea23581364a40522f6bcfb86bb1f2dca633', '0x596b573906218d3411850b26a6b437d6c4522fdb43d2d2386263f86d50b8b151'];
 const V3_BAL_MAXAGE = process.env.V3_BAL_MAXAGE ? Number(process.env.V3_BAL_MAXAGE) : 50000; // force full re-read if cache older than this (caps rebasing drift)
+const _residentBal = new Map(); const _residentBalBlock = new Map(); // opt#1 resident V3 balances
 export async function getV3Balances(pools, cacheKey) {
   const name = 'v3bal_' + cacheKey;
-  let cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
-  if (cache && cache.block != null && (BLOCK - cache.block) > V3_BAL_MAXAGE) cache = null; // periodic full re-scan
-  const raw = new Map();
+  const RESIDENT = !!process.env.TVL_RESIDENT && !process.env.TVL_NO_CACHE;
   const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
-  let toRead = pools;
-  if (cache && cache.block != null && cache.bal) {
-    for (const [addr, v] of Object.entries(cache.bal)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); raw.set(k, { q0: BigInt(v.slice(0, c)), q1: BigInt(v.slice(c + 1)) }); } }
-    const stale = new Set(pools.filter(p => !raw.has(p.key)).map(p => p.key));
-    if (cache.block < BLOCK) {
-      const ranges = []; for (let f = cache.block + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
-      const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [V3_BAL_EVENTS], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
-      for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (k) stale.add(k); }
-    }
-    toRead = pools.filter(p => stale.has(p.key));
+  let raw, fromBlock = null;
+  if (RESIDENT && _residentBal.has(name)) { raw = _residentBal.get(name); fromBlock = _residentBalBlock.get(name); }
+  else {
+    raw = new Map();
+    let cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
+    if (cache && cache.block != null && (BLOCK - cache.block) > V3_BAL_MAXAGE) cache = null; // periodic full re-scan
+    if (cache && cache.block != null && cache.bal) { for (const [addr, v] of Object.entries(cache.bal)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); raw.set(k, { q0: BigInt(v.slice(0, c)), q1: BigInt(v.slice(c + 1)) }); } } fromBlock = cache.block; }
   }
+  const stale = new Set(pools.filter(p => !raw.has(p.key)).map(p => p.key)); // new pools → read
+  if (fromBlock != null && fromBlock < BLOCK) { // pools with a balance event in (fromBlock,BLOCK] → re-read
+    const ranges = []; for (let f = fromBlock + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+    const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [V3_BAL_EVENTS], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+    for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (k) stale.add(k); }
+  }
+  const toRead = fromBlock == null ? pools : pools.filter(p => stale.has(p.key));
   await pMap(chunk(toRead, TUNE.tvlBatch / 2 | 0), async b => { const calls = []; for (const p of b) { calls.push({ to: p.token0, data: SEL.balanceOf + addrArg(p.address) }); calls.push({ to: p.token1, data: SEL.balanceOf + addrArg(p.address) }); } const r = await batchCall(calls); b.forEach((p, k) => { const a0 = r[2 * k], a1 = r[2 * k + 1]; let q0 = 0n, q1 = 0n; if (a0) { try { q0 = BigInt(a0); } catch {} } if (a1) { try { q1 = BigInt(a1); } catch {} } raw.set(p.key, { q0, q1 }); }); }, TUNE.tvlConc);
-  if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = raw.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.q0.toString() + ',' + rr.q1.toString(); } saveDisc(name, { block: BLOCK, bal: obj }); }
+  if (RESIDENT) { _residentBal.set(name, raw); _residentBalBlock.set(name, BLOCK); }
+  else if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = raw.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.q0.toString() + ',' + rr.q1.toString(); } saveDisc(name, { block: BLOCK, bal: obj }); }
   return raw;
 }
 async function readBalances(pools, type, ctx, cacheKey = 'default') {
@@ -258,21 +262,32 @@ export async function computeTvl(pools, type, ctx, key = 'default') {
 // all 514k via getStorageAt. Cold (no cache) reads everything. Correctness: the last
 // Sync ≤ BLOCK for a pool is exactly its reserve at BLOCK (no Sync after = no change).
 const M112 = (1n << 112n) - 1n;
+// opt#1 (universe loop): keep the parsed reserve Map RESIDENT in-process across re-filters.
+// Re-parsing the 33MB v2res cache to BigInt (+re-writing it) every 100-block re-filter was the
+// dominant loop cost; with TVL_RESIDENT set we parse once, reuse the Map, apply only the delta.
+const _residentReserves = new Map(); // name -> Map(key -> {r0,r1})  (block tracked separately)
+const _residentResBlock = new Map(); // name -> last-applied block
 async function getV2Reserves(pools, ctx, cacheKey) {
   const name = 'v2res_' + cacheKey;
-  const cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
-  const res = new Map();
+  const RESIDENT = !!process.env.TVL_RESIDENT && !process.env.TVL_NO_CACHE;
   const addrToKey = new Map(pools.map(p => [p.address.toLowerCase(), p.key]));
-  let needFull = pools;
-  if (cache && cache.block != null && cache.res) {
-    for (const [addr, v] of Object.entries(cache.res)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); res.set(k, { r0: BigInt(v.slice(0, c)), r1: BigInt(v.slice(c + 1)) }); } }
-    needFull = pools.filter(p => !res.has(p.key)); // pools new since the cache → full read
-    if (cache.block < BLOCK) { // apply Sync events for the new block range
-      const ranges = []; for (let f = cache.block + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
-      const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [SYNC_TOPIC], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
-      for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (!k) continue; const d = l.data; res.set(k, { r0: BigInt('0x' + d.slice(2, 66)) & M112, r1: BigInt('0x' + d.slice(66, 130)) & M112 }); }
+  let res, fromBlock = null;
+  if (RESIDENT && _residentReserves.has(name)) {           // reuse in-memory Map, no parse
+    res = _residentReserves.get(name); fromBlock = _residentResBlock.get(name);
+  } else {                                                  // build from file cache (first call) or empty
+    res = new Map();
+    const cache = process.env.TVL_NO_CACHE ? null : loadDisc(name);
+    if (cache && cache.block != null && cache.res) {
+      for (const [addr, v] of Object.entries(cache.res)) { const k = addrToKey.get(addr); if (k) { const c = v.indexOf(','); res.set(k, { r0: BigInt(v.slice(0, c)), r1: BigInt(v.slice(c + 1)) }); } }
+      fromBlock = cache.block;
     }
   }
+  if (fromBlock != null && fromBlock < BLOCK) {             // apply Sync delta (fromBlock+1 .. BLOCK)
+    const ranges = []; for (let f = fromBlock + 1; f <= BLOCK; f += TUNE.v3LogChunk) ranges.push([f, Math.min(f + TUNE.v3LogChunk - 1, BLOCK)]);
+    const chunks = await pMap(ranges, ([fr, to]) => rpc('eth_getLogs', [{ topics: [SYNC_TOPIC], fromBlock: '0x' + fr.toString(16), toBlock: '0x' + to.toString(16) }]), TUNE.v3LogConc);
+    for (const logs of chunks) for (const l of logs) { const k = addrToKey.get(l.address.toLowerCase()); if (!k) continue; const d = l.data; res.set(k, { r0: BigInt('0x' + d.slice(2, 66)) & M112, r1: BigInt('0x' + d.slice(66, 130)) & M112 }); }
+  }
+  const needFull = pools.filter(p => !res.has(p.key));      // pools new since the cache → full read
   if (needFull.length) {
     const factory = (ADAPTERS.find(x => x.key === cacheKey) || {}).factory;
     const L = factory ? await v2Layout(factory) : { resSlot: true };
@@ -281,7 +296,8 @@ async function getV2Reserves(pools, ctx, cacheKey) {
     else // non-standard layout → universal getReserves() eth_call
       await pMap(chunk(needFull, TUNE.tvlBatch), async b => { const r = await batchCall(b.map(p => ({ to: p.address, data: SEL.getReserves }))); b.forEach((p, k) => { const x = r[k]; if (!x || x.length < 130) return; res.set(p.key, { r0: BigInt('0x' + x.slice(2, 66)) & M112, r1: BigInt('0x' + x.slice(66, 130)) & M112 }); }); }, TUNE.tvlConc);
   }
-  if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = res.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.r0.toString() + ',' + rr.r1.toString(); } saveDisc(name, { block: BLOCK, res: obj }); }
+  if (RESIDENT) { _residentReserves.set(name, res); _residentResBlock.set(name, BLOCK); } // update resident; skip 33MB re-write
+  else if (!process.env.TVL_NO_SAVE) { const obj = {}; for (const p of pools) { const rr = res.get(p.key); if (rr) obj[p.address.toLowerCase()] = rr.r0.toString() + ',' + rr.r1.toString(); } saveDisc(name, { block: BLOCK, res: obj }); }
   return res;
 }
 
