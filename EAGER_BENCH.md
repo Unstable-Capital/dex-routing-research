@@ -101,6 +101,36 @@ math is <1ms):
 - One-time caveat: the **first** quote for a pool not pre-warmed triggers a `generateState` RPC
   (UniV4 143ms). A warm pass (one quote per pool) makes all subsequent quotes pure CPU.
 
+## Membership source, refresh & historical queryability (per adapter)
+
+Eager membership is NOT uniform, and NOT all TheGraph:
+
+| adapter | source / endpoint | refresh | historical (block-pinned) query? |
+|---|---|---|---|
+| BalancerV2/V3 | **Balancer API** `api-v3.balancer.fi` (min $100 liq, top by totalLiquidity) | dex-lib **self-refreshes** (`setInterval`→`updatePoolState`) | **NO** — custom API, current-only |
+| UniswapV4 | **TheGraph** gateway (`querySubgraph`), per-token top-N by volumeUSD | per-token query at discovery/quote | **capable** — add `block:{number}` |
+| MaverickV1/V2 | TheGraph gateway, per-token by balanceUSD | per-token `_querySubgraph` | **capable** |
+| SolidlyV3 | TheGraph gateway, per-token by TVL (`liquidity_gt:0`) | per-token `getTopPoolsForToken` | **capable** |
+| CurveV1, Ekubo, FluidDex, PSMs, Angle, Synapse | config / on-chain | static / event | N/A |
+
+Key facts:
+- Subgraph-membership adapters' pool list is a **time series** (grows as pools deploy). Init captures
+  a snapshot; new pools appear on the next query.
+- **BalancerV2/V3 use Balancer's custom API (`api-v3.balancer.fi`), NOT raw TheGraph** → membership
+  is TVL-curated (min $100) and **current-only; no historical/block query**. Historical membership
+  would need an on-chain scan (Vault `PoolRegistered`).
+- **UniV4/Maverick/SolidlyV3 hit the raw TheGraph gateway**, which supports time-travel via
+  `block:{number:N}`. Queries don't use it today (current-only) but CAN. Caveats: needs
+  `apiKeyTheGraph`; decentralized subgraphs may prune old blocks / cap time-travel depth.
+- **dex-lib already self-refreshes membership** for these (Balancer: internal `setInterval`;
+  UniV4/Maverick/Solidly: per-token subgraph query at discovery) — so a separate periodic re-query
+  on our side would be redundant for LIVE operation.
+- **Historical-series implication:** an eager backtest at B0 that just re-uses today's membership is
+  wrong (includes pools that didn't exist at B0, misses removed ones). Faithful historical
+  membership = block-pinned subgraph query (UniV4/Maverick/Solidly only) OR on-chain event scan
+  (Balancer, and anything not on TheGraph). State can be pinned to B0 (`generateState(B0)`);
+  membership pinning is the harder half and is only free for the TheGraph adapters.
+
 ## Should we reimplement eager steady-state ourselves? — NO
 
 - Event steady-state = `getLogs(1 block)` + in-memory `processLog`. dex-lib already does exactly
