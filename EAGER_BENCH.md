@@ -45,21 +45,45 @@ adapter per process for clean memory) + a getLogs steady-state probe. Block 2542
 
 ## Steady-state: processLog, and does warm scale with #blocks?
 
-All event-driven → steady-state = `getLogs(new blocks)` + in-memory `processLog`. Measured getLogs
-+ log volume on the singleton event sources:
+All event-driven → steady-state = `getLogs(new blocks)` + in-memory `processLog`. Measured
+(`bench_eager_steady.mjs`) the getLogs volume + cost each adapter must process per 1/10/100-block
+window from B (over ALL its subscribed addresses, no filter):
 
-| adapter (subscribed addr) | +1 blk | +10 blk | +100 blk |
-|---|---|---|---|
-| UniswapV4 (PoolManager) | 11 logs, 15ms | 112 logs, 5ms | 1535 logs, 34ms |
-| BalancerV2 (Vault) | 0 logs, 1ms | 0 logs, 2ms | 51 logs, 9ms |
+| adapter | subs | addrs | +1 blk | +10 blk | +100 blk |
+|---|---|---|---|---|---|
+| UniswapV4 | 1 | 1 | 11 log / 13ms | 112 log / 5ms | 1535 log / 37ms |
+| OSwap | 3 | 8 | 44 log / 21ms | 491 log / 7ms | 6027 log / 58ms |
+| LitePsm | 1 | 3 | 57 log / 19ms | 693 log / 10ms | 7666 log / 68ms |
+| BalancerV2 | 1 | 1 | 0 / 13ms | 0 / 2ms | 51 log / 11ms |
+| BalancerV3 | 2 | 4 | 0 / 13ms | 7 log / 3ms | 31 log / 13ms |
+| FluidDex | 49 | 49 | 0 / 17ms | 1 / 4ms | 21 log / 19ms |
+| MaverickV1 | 147 | 147 | 0 / 12ms | 0 / 3ms | 2 log / 20ms |
+| MaverickV2 | 62 | 62 | 0 / 18ms | 0 / 4ms | 5 log / 22ms |
+| AaveGsm | 2 | 3 | 2 log / 17ms | 6 log / 3ms | 130 log / 20ms |
+| Ekubo | 230 | 2 | 0 / 18ms | 0 / 1ms | 1 log / 10ms |
+| SolidlyV3 | 8 | 8 | 0 / 17ms | 0 / 3ms | 1 log / 14ms |
+| others (Synapse, AngleTransmuter, Cap, FluidDexLite, PancakeSwapV2*) | — | — | ~0 log / ~18ms | | |
 
-- **YES — steady-state scales with #blocks**, via log count (∝ blocks × per-pool activity):
-  UniV4 ≈ 11 logs/block, BalancerV2 ≈ 0.5 logs/block.
-- BUT it's cheap: `getLogs` is one fast call/cycle (5–34ms), and `processLog` applies each log
-  **in memory** (sub-ms). So per-block steady-state ≈ **~10–20ms** for an active adapter, less for
-  quiet ones. The scaling is in the (in-memory) processLog count, not RPC.
-- After each update the pool state is current → **still quote-ready** (dex-lib's EventPool state IS
-  the in-memory quote input; the resident-universe demo already quotes `1 WETH→USDC` in ~3ms).
+- **YES — steady-state scales with #blocks**, via **log count** (∝ blocks × activity): UniV4 ~15
+  logs/block, OSwap ~60/block, LitePsm ~77/block; most others <1/block.
+- The **getLogs** RPC is one call/cycle and stays small (**2–70ms even for 100 blocks**; latency-
+  bound, not volume-bound at this scale — note +10 is often faster than +1 due to reth caching).
+- **processLog** applies each log in memory (~0.2ms/log rough). So per-block steady-state ≈ getLogs
+  (~10–20ms) + processLog (busiest ~15 logs/block → ~3ms; OSwap/LitePsm ~60–77/block → ~12–15ms).
+  **≈ 10–35ms/block**, all under 100ms.
+- Notes: `CurveV1` collected 0 subscribers (lazy event pools, none active at init → nothing to
+  watch). `PancakeSwapV2`* exposes 1 subscriber/1 addr with 0 logs — its subscriber model differs
+  (not per-pair here). Per-pool adapters (Maverick 62–147, FluidDex 49) getLogs their whole address
+  list in one call, still fast.
+
+### Measurement caveat (honest)
+I did **not** drive dex-lib's real `update()`/`processLog` historically. dex-lib inits state at the
+**live head** and `setState` won't move a singleton's state *backward* to B (and `generateState(B)`
+returned empty for UniV4) — historical replay is blocked by dex-lib's head-oriented design. So the
+`getLogs`+log-volume above is solid; the `processLog` wall-time (~0.2ms/log) is an estimate. A clean
+processLog number needs **live-head** operation (wait for real blocks) or a **pinned-provider**
+harness — best done in the shared dex-lib EventPool universe. After each update the state is current
+→ **quote-ready** (the resident-universe demo already quotes `1 WETH→USDC` in ~3ms).
 
 ## Should we reimplement eager steady-state ourselves? — NO
 
