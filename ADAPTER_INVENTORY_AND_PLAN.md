@@ -1,0 +1,93 @@
+# Full adapter inventory (69 mainnet) + benchmark plan for eager adapters
+
+## Classification (from `_classify_all.mjs`)
+
+- **LAZY-AMM (14)** — no pools at init, enumerable via factory.
+- **EAGER (19)** — load pools + state at `initializePricing`.
+- **STATELESS/RFQ (36)** — nothing to enumerate (1:1 wrappers, or off-chain RFQ).
+
+---
+
+## 1. Lazy adapters NOT yet benchmarked (4 of 14)
+
+I optimized 10 (UniV2/DefiSwap/Sushi/Shiba/Verse + UniV3/SushiV3/PancakeV3 + RingV2/Supernova).
+The remaining 4 the classifier flagged as "lazy" are **not** V2/V3 and split two ways:
+
+| adapter | real pools? | mechanics | action |
+|---|---|---|---|
+| **CurveV1Factory** | **yes** — `pool_count()` + `pool_list(i)` on-chain | StableSwap, **poll-based** state | **benchmark (new)** |
+| **CurveV1StableNg** | **yes** — same factory enumeration | StableSwap-NG, poll-based | **benchmark (new)** |
+| AaveV3Stata | **no** — 1:1 wrapper (underlying↔aToken↔stata) | ERC4626-style conversion | reclassify → stateless |
+| AaveV3StataV2 | no — same | conversion | reclassify → stateless |
+
+**So the genuinely-missing benchmark targets are the two Curve factories.** They differ from V2/V3:
+- **discover:** `pool_count()` then batch `pool_list(i)` (like V2's allPairs, but Curve API); pools have 2–4+ coins, not just token0/token1.
+- **filter (TVL):** read each pool's coin balances (`balances(i)`) + coin decimals → sum coin values (all coins, multi-asset). No anchor-side ×2 shortcut (not constant-product).
+- **warm:** dex-lib CurveV1Factory pricing (StableSwap invariant); state is **polled**, not event-driven.
+- Aave Stata: skip TVL/warm — quote is a deterministic conversion; treat like the wrappers.
+
+---
+
+## 2. Eager adapters — plan (stages differ from lazy)
+
+**Key fact: for eager adapters, `init` already does discover + warm.** `initAll`/`initializePricing`
+loads the pool list AND generates on-chain state, so every pool is resident and **quotable
+immediately after init**. There is no separate "warm" stage. So the lazy pipeline
+(discover→filter→warm) collapses to:
+
+```
+COLD:  init  ( = discover + warm, combined )   →   [optional TVL filter]
+STEADY: state update  ( EVENT-driven  OR  POLL-driven )
+```
+
+### Two steady-state mechanisms (this is the important axis)
+
+| mechanism | adapters (examples) | steady-state cost | freshness |
+|---|---|---|---|
+| **EVENT** (StatefulEventSubscriber → `processLog`) | UniswapV4(992), BalancerV2(183)/V3(25), MaverickV1(147)/V2(61), SolidlyV3(24), Ekubo(230), FluidDex(48), PancakeSwapV2(4692) | process new-block logs for touched pools (cheap, ~ms/block) | real-time (per block) |
+| **POLL** (StatePollingManager → periodic `eth_call`) | **CurveV1(36), CurveV1Factory, CurveV1StableNg** | batched `eth_call` of every pool's state each interval | stale up to poll interval |
+
+(BalancerV2 also *discovers* its pool list from an off-chain API/subgraph, not on-chain —
+another discovery variant to note.)
+
+### Benchmark metrics per eager adapter
+
+**Cold (init):**
+- `init` wall-time (time to become quotable), pool count, memory.
+- sub-split if measurable: pool-list fetch vs on-chain `generateState`.
+
+**Filter (optional, for a resident quote universe):**
+- compute TVL of the loaded pools, keep ≥ $10k. Cheap — state already resident. Purpose: shrink
+  the quotable set / rank, not to save loading (they're small: ~6.5k pools total across all 19).
+
+**Steady-state (the differentiator):**
+- **EVENT adapters:** latency to apply one block's logs (ms/block); staleness ≈ 0 (real-time).
+  Same shape as our lazy incremental — cheap, delta-proportional.
+- **POLL adapters (Curve):** cost per poll cycle (batched `eth_call` over all pool states) and
+  the interval → **staleness = up to one interval**. The knob is interval vs freshness vs RPC
+  load. This is the one place steady-state is *not* free — measure poll-cycle time and pick an
+  interval (e.g. quote-critical Curve pools polled tighter).
+
+### What to look for
+- **Cold:** which eager adapters have slow init (API round-trips, big `generateState` multicalls)
+  — UniswapV4(992), PancakeSwapV2(4692), Ekubo(230), BalancerV2(183) are the largest.
+- **Steady-state:** event adapters ≈ solved (self-updating, ~free). **Curve (poll) is the real
+  study** — poll-cycle `eth_call` cost × #pools × 1/interval, and whether we can event-ify any of
+  its state (virtual_price/balances change on add_liquidity/exchange/remove_liquidity events,
+  but A-ramping and admin actions may still need polling).
+
+---
+
+## 3. Stateless / RFQ (36) — no discover/filter/warm
+
+1:1 wrappers (Weth, wstETH, sUSDe, DaiUsds, MkrSky, …) quote by a fixed formula — nothing to
+benchmark. RFQ (Bebop, Hashflow, Native, SwaapV2) quote via off-chain API/websocket — "steady
+state" = keeping the connection/auth alive (note: Native/Hashflow currently error on
+auth/market-makers in this env). Out of scope for the pool pipeline.
+
+---
+
+## Suggested next benchmarks
+1. **CurveV1Factory + CurveV1StableNg** — full discover/filter/warm, multi-coin TVL, poll state.
+2. **Eager cold-init sweep** — time `init` per adapter (esp. UniV4, PancakeSwapV2, Ekubo, Balancer).
+3. **Curve poll steady-state** — poll-cycle cost vs interval vs staleness.
