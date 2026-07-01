@@ -72,3 +72,9 @@ adapters' fee-tiers per pair (~55s); per-adapter warm skips cross-adapter probin
 CAVEAT: partitions live in separate processes → a UNIFIED cross-adapter quote (multi-hop spanning V2+V3)
 needs cross-process state (IPC/shared-mem) or running the quote in the owning process. Fine for the
 materialization+validity benchmark (full state IS resident across processes, no RPC). Scales to more workers.
+
+### idea#5 at Loop-2 scale (RANGE=10000) + reliability
+2-worker (V3|V2) WALL 93s vs ~160s single (~1.7x directionally) BUT workers crashed at seg 10/10
+under 2-worker reth contention (transient RPC error) — ReplayBlockManager had NO retry. Added retry
+to _post (network) + _call (rpc-error). Loop-1 idea#5 (1000-blk) is the clean validated result (2.5x).
+Reth is contended (~47% CPU, chain-following + heavy runs) making 10000-blk runs flaky regardless.

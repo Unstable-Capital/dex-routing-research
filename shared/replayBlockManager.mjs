@@ -29,8 +29,20 @@ export class ReplayBlockManager {
     this.topics = topics;
     this.stats = { advances: 0, logsApplied: 0, headersFetched: 0, updateCalls: 0 };
   }
-  async _post(body) { const r = await fetch(this.rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return r.json(); }
-  async _call(method, params) { const j = await this._post({ jsonrpc: '2.0', id: this._id++, method, params }); if (j.error) throw new Error(j.error.message); return j.result; }
+  async _post(body, tries = 4) { // retry transient errors (prevents crashes under multi-worker reth contention)
+    for (let i = 0; i < tries; i++) {
+      try { const r = await fetch(this.rpc, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return await r.json(); }
+      catch (e) { if (i === tries - 1) throw e; await new Promise(res => setTimeout(res, 200 * (i + 1))); }
+    }
+  }
+  async _call(method, params, tries = 3) {
+    for (let i = 0; i < tries; i++) {
+      const j = await this._post({ jsonrpc: '2.0', id: this._id++, method, params });
+      if (!j.error) return j.result;
+      if (i === tries - 1) throw new Error(j.error.message);
+      await new Promise(res => setTimeout(res, 200 * (i + 1)));
+    }
+  }
 
   // ---- IBlockManager surface (dex-lib calls these) ----
   subscribeToLogs(subscriber, contractAddress, _afterBlockNumber) {
