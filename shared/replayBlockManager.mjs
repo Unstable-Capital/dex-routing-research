@@ -81,6 +81,56 @@ export class ReplayBlockManager {
     return { logs: logs.length, subs: this.subs.length, ms: Date.now() - t0 };
   }
 
+  // Buffered historical SERIES: prefetch the whole range's logs ONCE (chunked), then materialize
+  // state block-by-block, calling onBlock(b, {logs}) after each so the caller can quote at every
+  // block. Same per-block processLog work as N× advanceTo(+1), but ONE getLogs pass instead of N
+  // — collapses N round-trips into a few chunked calls (big win vs remote RPC; modest vs local).
+  // Only for a KNOWN historical range; live head-following must fetch per new block.
+  async advanceSeries(toBlock, onBlock) {
+    const from = this._blockNumber + 1;
+    if (toBlock < from) return { blocks: 0, logs: 0, fetchMs: 0, totalMs: 0 };
+    const t0 = Date.now();
+    const chunk = (arr, n) => { const o = []; for (let i = 0; i < arr.length; i += n) o.push(arr.slice(i, i + n)); return o; };
+    // 1. prefetch ALL logs over (from..toBlock] once
+    const addrUnion = [...this.byAddr.keys()];
+    const tasks = [];
+    for (const aC of chunk(addrUnion, this.addrChunk))
+      for (let f = from; f <= toBlock; f += this.logChunk)
+        tasks.push([aC, f, Math.min(f + this.logChunk - 1, toBlock)]);
+    const raw = []; let i = 0;
+    await Promise.all(Array.from({ length: this.conc }, async () => {
+      while (i < tasks.length) { const [aC, f, t] = tasks[i++]; const part = await this._call('eth_getLogs', [{ address: aC, ...(this.topics ? { topics: [this.topics] } : {}), fromBlock: hx(f), toBlock: hx(t) }]); for (const l of part) raw.push(l); }
+    }));
+    const logs = raw.map(l => ({ address: l.address, topics: l.topics, data: l.data, blockNumber: num(l.blockNumber), logIndex: num(l.logIndex), transactionIndex: num(l.transactionIndex ?? '0x0'), transactionHash: l.transactionHash, blockHash: l.blockHash, removed: false }));
+    // 2. headers for blocks that carry logs
+    const blockHeaders = {};
+    const bns = [...new Set(logs.map(l => l.blockNumber))].sort((a, b) => a - b);
+    let hi = 0;
+    await Promise.all(Array.from({ length: this.conc }, async () => {
+      while (hi < bns.length) { const bn = bns[hi++]; const b = await this._call('eth_getBlockByNumber', [hx(bn), false]); blockHeaders[bn] = { number: bn, hash: b.hash, parentHash: b.parentHash, timestamp: num(b.timestamp) }; }
+    }));
+    this.stats.headersFetched += bns.length;
+    const fetchMs = Date.now() - t0;
+    // 3. index buffer by block (sorted)
+    logs.sort((a, b) => a.blockNumber - b.blockNumber || a.logIndex - b.logIndex);
+    const byBlock = new Map();
+    for (const l of logs) { let a = byBlock.get(l.blockNumber); if (!a) byBlock.set(l.blockNumber, a = []); a.push(l); }
+    // 4. materialize block-by-block from the buffer + emit each block
+    let applied = 0;
+    for (let b = from; b <= toBlock; b++) {
+      const blockLogs = byBlock.get(b);
+      if (blockLogs && blockLogs.length) {
+        const bucket = new Map();
+        for (const l of blockLogs) { const subs = this.byAddr.get(l.address.toLowerCase()); if (!subs) continue; for (const sub of subs) { let arr = bucket.get(sub); if (!arr) bucket.set(sub, arr = []); arr.push(l); } }
+        for (const [sub, mine] of bucket) { await sub.update(mine, blockHeaders); this.stats.updateCalls++; applied += mine.length; }
+      }
+      this._blockNumber = b;
+      if (onBlock) await onBlock(b, { logs: blockLogs ? blockLogs.length : 0 });
+    }
+    this.stats.advances++; this.stats.logsApplied += applied;
+    return { blocks: toBlock - from + 1, logs: logs.length, applied, fetchMs, totalMs: Date.now() - t0 };
+  }
+
   async startLive({ pollMs = 3000, onBlock } = {}) {
     this._live = true;
     while (this._live) {
