@@ -89,3 +89,13 @@ forever; only successful reads cached).
   how many pools traded in them. Each stage touches only the delta.
 
 See `OPTIMIZATION_SUMMARY.md` (what/why) and `BENCH_LOG.md` (per-iteration timings).
+
+## Resident universe = dex-lib EventPools (shared/residentUniverse.mjs)
+Single source of state: dex-lib's per-pool EventPool (StatefulEventSubscriber) — no
+second copy. Our discover+filter picks WHICH pairs to make resident; `buildResidentUniverse`
+warms each survivor pair (one getPoolPrices → generateState + caches the EventPool), then
+exposes native `quote(src,dest,amounts)` for ANY algorithm (router/arb).
+- Demo: warmed 150 pairs in 2.7s; `quote(1 WETH→USDC)` → 14 resident pools across all 10
+  adapters with prices+gas+address in **3ms**; re-quote (resident, no fetch) **1ms**.
+- Live maintenance: dex-lib's blockManager dispatches new-block logs to each pool's
+  processLog, so warmed pools self-update — swap DummyDexHelper for a live-head helper.
